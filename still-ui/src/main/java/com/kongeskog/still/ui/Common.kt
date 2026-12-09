@@ -94,6 +94,14 @@ object Icons {
         moveTo(15.5f, 9f); arcToRelative(4f, 4f, 0f, false, true, 0f, 6f)
         moveTo(18f, 6.5f); arcToRelative(7.5f, 7.5f, 0f, false, true, 0f, 11f)
     }
+    val Bluetooth = lineIcon("Bluetooth") {
+        moveTo(6.5f, 6.5f); lineTo(17.5f, 17.5f); lineTo(12f, 22f); lineTo(12f, 2f); lineTo(17.5f, 6.5f); lineTo(6.5f, 17.5f)
+    }
+    val Headset = lineIcon("Headset") {
+        moveTo(4f, 14f); arcToRelative(8f, 8f, 0f, false, true, 16f, 0f)
+        moveTo(4f, 13f); lineTo(4f, 18f); arcToRelative(2f, 2f, 0f, false, false, 2f, 2f); lineTo(7.5f, 20f); lineTo(7.5f, 13f); close()
+        moveTo(20f, 13f); lineTo(20f, 18f); arcToRelative(2f, 2f, 0f, false, true, -2f, 2f); lineTo(16.5f, 20f); lineTo(16.5f, 13f); close()
+    }
     val Search = lineIcon("Search") { circle(10.5f, 10.5f, 6f); moveTo(15f, 15f); lineTo(20.5f, 20.5f) }
     val Attach = lineIcon("Attach") {
         moveTo(4f, 5f); lineTo(20f, 5f); lineTo(20f, 19f); lineTo(4f, 19f); close()

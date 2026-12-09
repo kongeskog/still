@@ -551,7 +551,21 @@ fun MessageScreen(
 }
 
 
-data class CallUi(val name: String, val status: String, val incoming: Boolean, val muted: Boolean, val speaker: Boolean)
+enum class CallAudioKindUi { Earpiece, Speaker, Bluetooth, Wired }
+
+/** One selectable audio output endpoint shown on [CallAudioScreen]. */
+data class CallAudioOption(val id: Int, val kind: CallAudioKindUi, val label: String)
+
+data class CallUi(
+    val name: String,
+    val status: String,
+    val incoming: Boolean,
+    val muted: Boolean,
+    val audioKind: CallAudioKindUi = CallAudioKindUi.Earpiece,
+    val audioLabel: String = "",
+    /** True when Bluetooth or wired headphones are connected in addition to phone and speaker. */
+    val hasMultipleAudio: Boolean = false,
+)
 
 /**
  * A voice call, laid out like the Kompakt's own phone call screens: status and name at the
@@ -559,9 +573,24 @@ data class CallUi(val name: String, val status: String, val incoming: Boolean, v
  * circle with a lowered handset) at the bottom. Only the timer changes while a call runs.
  */
 @Composable
-fun CallScreen(state: CallUi, onAnswer: () -> Unit, onEnd: () -> Unit, onMute: (Boolean) -> Unit, onSpeaker: (Boolean) -> Unit) {
+fun CallScreen(
+    state: CallUi,
+    onAnswer: () -> Unit,
+    onEnd: () -> Unit,
+    onMute: (Boolean) -> Unit,
+    onAudio: () -> Unit,
+    /** Minimizes the call screen so the user can browse messages while staying on the call. */
+    onMinimize: (() -> Unit)? = null,
+) {
     Column(Modifier.fillMaxSize().background(Color.White), horizontalAlignment = Alignment.CenterHorizontally) {
-        Spacer(Modifier.height(72.dp))
+        if (!state.incoming && onMinimize != null) {
+            Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                BarAction(Icons.Back, stringResource(R.string.back), onMinimize)
+            }
+            Spacer(Modifier.height(16.dp))
+        } else {
+            Spacer(Modifier.height(72.dp))
+        }
         TextMMD(state.status, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(12.dp))
         TextMMD(
@@ -577,13 +606,64 @@ fun CallScreen(state: CallUi, onAnswer: () -> Unit, onEnd: () -> Unit, onMute: (
                 CallButton(Icons.Phone, stringResource(R.string.accept), filled = true, onClick = onAnswer)
             }
         } else {
+            val audioIcon = when {
+                !state.hasMultipleAudio -> Icons.Speaker
+                state.audioKind == CallAudioKindUi.Bluetooth -> Icons.Bluetooth
+                state.audioKind == CallAudioKindUi.Wired -> Icons.Headset
+                state.audioKind == CallAudioKindUi.Speaker -> Icons.Speaker
+                else -> Icons.Phone
+            }
+            val audioLabel = when {
+                !state.hasMultipleAudio -> stringResource(R.string.speaker)
+                state.audioLabel.isNotBlank() -> state.audioLabel
+                state.audioKind == CallAudioKindUi.Bluetooth -> stringResource(R.string.bluetooth)
+                state.audioKind == CallAudioKindUi.Wired -> stringResource(R.string.headset)
+                state.audioKind == CallAudioKindUi.Speaker -> stringResource(R.string.speaker)
+                else -> stringResource(R.string.phone_earpiece)
+            }
+            val audioFilled = if (state.hasMultipleAudio) state.audioKind != CallAudioKindUi.Earpiece else state.audioKind == CallAudioKindUi.Speaker
+            val audioOutlined = state.hasMultipleAudio && state.audioKind == CallAudioKindUi.Earpiece
             Row(Modifier.padding(bottom = 40.dp), verticalAlignment = Alignment.Top) {
                 CallButton(Icons.MicOff, stringResource(R.string.mute), filled = state.muted, outlined = false) { onMute(!state.muted) }
                 Spacer(Modifier.width(72.dp))
-                CallButton(Icons.Speaker, stringResource(R.string.speaker), filled = state.speaker, outlined = false) { onSpeaker(!state.speaker) }
+                CallButton(audioIcon, audioLabel, filled = audioFilled, outlined = audioOutlined, onClick = onAudio)
             }
             Box(Modifier.padding(bottom = 32.dp)) { CallButton(Icons.Phone, stringResource(R.string.end_call), filled = false, lowered = true, onClick = onEnd) }
         }
+    }
+}
+
+/** Full-screen audio output picker for calls when Bluetooth or wired headphones are available. */
+@Composable
+fun CallAudioScreen(options: List<CallAudioOption>, selectedId: Int, onSelect: (Int) -> Unit, onBack: () -> Unit) {
+    Screen(stringResource(R.string.audio), onBack) {
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(options.size, key = { options[it].id }) { i ->
+                val option = options[i]
+                ChoiceRow(option.label, option.id == selectedId) { onSelect(option.id) }
+            }
+        }
+    }
+}
+
+/** Slim top bar shown while browsing messages during an active voice call; tap to return to the call. */
+@Composable
+fun ActiveCallBar(name: String, status: String, onReturn: () -> Unit) {
+    Column(Modifier.fillMaxWidth().background(Color.White).clickable(onClick = onReturn)) {
+        Row(
+            Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Phone, stringResource(R.string.return_to_call), Modifier.size(22.dp))
+            Spacer(Modifier.width(10.dp))
+            TextMMD(
+                name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(8.dp))
+            TextMMD(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
+        HorizontalDividerMMD(thickness = 2.dp)
     }
 }
 
@@ -593,7 +673,7 @@ fun CallScreen(state: CallUi, onAnswer: () -> Unit, onEnd: () -> Unit, onMute: (
  */
 @Composable
 private fun CallButton(icon: ImageVector, label: String, filled: Boolean, outlined: Boolean = true, lowered: Boolean = false, onClick: () -> Unit) {
-    Column(Modifier.width(96.dp).clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(Modifier.width(112.dp).clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             Modifier.size(72.dp)
                 .then(if (filled) Modifier.background(Color.Black, CircleShape) else if (outlined) Modifier.border(2.dp, Color.Black, CircleShape) else Modifier),
@@ -601,6 +681,6 @@ private fun CallButton(icon: ImageVector, label: String, filled: Boolean, outlin
         ) {
             Icon(icon, null, Modifier.size(36.dp).then(if (lowered) Modifier.rotate(135f) else Modifier), tint = if (filled) Color.White else Color.Black)
         }
-        TextMMD(label, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        TextMMD(label, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

@@ -418,6 +418,7 @@ class SignalClient private constructor(private val context: Context) {
     fun endCall() { calls?.hangUp() }
     fun setCallMuted(muted: Boolean) { calls?.setMuted(muted) }
     fun setCallSpeaker(on: Boolean) { calls?.setSpeaker(on) }
+    fun setCallAudioRoute(deviceId: Int) { calls?.setAudioRoute(deviceId) }
 
     // --- Reactive Queries ---
 
@@ -714,6 +715,10 @@ class SignalClient private constructor(private val context: Context) {
         private const val UPDATE_DUE_AFTER_DAYS = 60
         /** Intent extra naming the conversation a notification should open. */
         const val EXTRA_THREAD = Notifier.EXTRA_THREAD
+        /** Intent extra asking MainActivity to bring the active call screen to the front. */
+        const val EXTRA_SHOW_CALL = Notifier.EXTRA_SHOW_CALL
+        /** Intent extra asking MainActivity to answer an incoming call immediately (from notification). */
+        const val EXTRA_ANSWER_CALL = Notifier.EXTRA_ANSWER_CALL
 
         @Volatile private var instance: SignalClient? = null
 

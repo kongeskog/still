@@ -3,13 +3,22 @@ package com.kongeskog.still
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import com.kongeskog.still.bridge.Spike
+import com.kongeskog.still.ui.ActiveCallBar
+import com.kongeskog.still.ui.CallAudioKindUi
+import com.kongeskog.still.ui.CallAudioOption
+import com.kongeskog.still.ui.CallAudioScreen
 import com.kongeskog.still.ui.CheckLine
 import com.kongeskog.still.ui.SpikeScreen
 import com.mudita.mmd.ThemeMMD
@@ -113,8 +122,39 @@ class DemoActivity : ComponentActivity() {
                     "timer" -> TimerScreen(604800, { if (it == 0) "Off" else "$it s" }, {}, {})
                     "contacts" -> ContactsScreen(people, {}, onNewGroup = {}) {}
                     "newgroup" -> NewGroupScreen(people, false, {}) { _, _ -> }
-                    "call" -> CallScreen(CallUi("Ada Lovelace", "2:41", incoming = false, muted = false, speaker = true), {}, {}, {}, {})
-                    "call-in" -> CallScreen(CallUi("Ada Lovelace", "Incoming call…", incoming = true, muted = false, speaker = false), {}, {}, {}, {})
+                    "call" -> CallScreen(
+                        CallUi("Ada Lovelace", "2:41", incoming = false, muted = false, audioKind = CallAudioKindUi.Speaker),
+                        onAnswer = {}, onEnd = {}, onMute = {}, onAudio = {}, onMinimize = {},
+                    )
+                    "call-bt" -> CallScreen(
+                        CallUi("Ada Lovelace", "2:41", incoming = false, muted = false, audioKind = CallAudioKindUi.Bluetooth, audioLabel = "AirPods Pro", hasMultipleAudio = true),
+                        onAnswer = {}, onEnd = {}, onMute = {}, onAudio = {}, onMinimize = {},
+                    )
+                    "call-audio" -> CallAudioScreen(
+                        options = listOf(
+                            CallAudioOption(1, CallAudioKindUi.Earpiece, "Phone"),
+                            CallAudioOption(2, CallAudioKindUi.Speaker, "Speaker"),
+                            CallAudioOption(3, CallAudioKindUi.Bluetooth, "AirPods Pro"),
+                        ),
+                        selectedId = 3,
+                        onSelect = {},
+                        onBack = {},
+                    )
+                    "chat-call" -> Column(Modifier.fillMaxSize()) {
+                        ActiveCallBar("Ada Lovelace", "2:41", onReturn = {})
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            ConversationScreen(
+                                "Book club", "Signal · 1 wk", bubbles, showSenders = true, largeText = false, enterSends = false,
+                                replyingTo = null, onCancelReply = {},
+                                onBack = {}, onDetails = {}, onMessage = {}, onRetry = {}, onTyping = {},
+                                onSend = { _ -> },
+                            )
+                        }
+                    }
+                    "call-in" -> CallScreen(
+                        CallUi("Ada Lovelace", "Incoming call…", incoming = true, muted = false),
+                        onAnswer = {}, onEnd = {}, onMute = {}, onAudio = {},
+                    )
                     "safety" -> SafetyNumberScreen("Ada Lovelace", "123456789012345678901234567890123456789012345678901234567890".chunked(5).mapIndexed { i, _ -> "%05d".format((i * 7919 + 10007) % 100000) }.joinToString(""), {})
                     "search" -> SearchScreen(
                         listOf(SearchItem(1, 1, "Ada Lovelace", "Are we still on for the walk tomorrow?", "9:12 AM"), SearchItem(2, 2, "Book club", "Walk first, then coffee", "Thursday")),

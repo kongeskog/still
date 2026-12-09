@@ -17,6 +17,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -45,9 +47,37 @@ class ConnectionService : Service() {
                 stopSelf()
                 return@launch
             }
-            // One update per state change; the text is all that redraws.
-            client.connection.collect { state ->
-                getSystemService(NotificationManager::class.java).notify(Notifier.CONNECTION_ID, Notifier.connection(this@ConnectionService, state))
+            // One update per state change; during a call, promote the foreground notification
+            // to CallStyle.forOngoingCall (required on Android 12+ for ongoing call controls).
+            combine(client.connection, client.call) { conn, call -> conn to call }
+                .distinctUntilChanged { a, b ->
+                    a.first == b.first &&
+                        a.second.phase == b.second.phase &&
+                        a.second.name == b.second.name &&
+                        a.second.connectedAt == b.second.connectedAt
+                }
+                .collect { (conn, call) ->
+                    updateForegroundNotification(conn, call)
+                }
+        }
+    }
+
+    private fun updateForegroundNotification(conn: String, call: CallState) {
+        val activeCall = call.phase != CallPhase.Idle && call.phase != CallPhase.Incoming
+        if (activeCall) {
+            Notifier.cancelCall(this)
+            try {
+                startForeground(Notifier.CONNECTION_ID, Notifier.ongoingCall(this, call))
+            } catch (t: Throwable) {
+                Log.w("StillService", "Could not promote ongoing call notification: ${t.javaClass.simpleName}")
+                getSystemService(NotificationManager::class.java).notify(Notifier.CONNECTION_ID, Notifier.connection(this, conn))
+            }
+        } else {
+            val notif = Notifier.connection(this, conn)
+            try {
+                startForeground(Notifier.CONNECTION_ID, notif)
+            } catch (_: Throwable) {
+                getSystemService(NotificationManager::class.java).notify(Notifier.CONNECTION_ID, notif)
             }
         }
     }
@@ -74,7 +104,8 @@ class ConnectionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Called again when a call is answered from the screen: only a service put in the
         // foreground while the app is visible may keep the microphone once the screen is off.
-        startForeground(Notifier.CONNECTION_ID, Notifier.connection(this, SignalClient.get(this).connection.value))
+        val client = SignalClient.get(this)
+        updateForegroundNotification(client.connection.value, client.call.value)
         return START_STICKY
     }
     override fun onBind(intent: Intent?): IBinder? = null
@@ -110,13 +141,34 @@ class BootReceiver : BroadcastReceiver() {
     }
 }
 
+/** Handles Hang Up / Decline actions tapped on Still's call notifications. */
+class CallActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        when (intent.action) {
+            ACTION_HANG_UP, ACTION_DECLINE -> SignalClient.get(context).endCall()
+        }
+    }
+
+    companion object {
+        const val ACTION_HANG_UP = "com.kongeskog.still.action.HANG_UP"
+        const val ACTION_DECLINE = "com.kongeskog.still.action.DECLINE"
+    }
+}
+
 internal object Notifier {
     const val CONNECTION_ID = 1
     private const val CONNECTION_CHANNEL = "connection"
     private const val MESSAGE_CHANNEL = "messages"
+    private const val ONGOING_CALL_CHANNEL = "ongoing_calls"
     const val EXTRA_THREAD = "thread"
+    const val EXTRA_SHOW_CALL = "show_call"
+    const val EXTRA_ANSWER_CALL = "answer_call"
     /** Thread notifications use the thread id, offset past the fixed ids. */
     private const val THREAD_ID_BASE = 1000
+    private const val REQ_SHOW_CALL = 2001
+    private const val REQ_ANSWER_CALL = 2002
+    private const val REQ_HANG_UP = 2003
+    private const val REQ_DECLINE = 2004
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -127,6 +179,13 @@ internal object Notifier {
             },
         )
         manager.createNotificationChannel(NotificationChannel(MESSAGE_CHANNEL, context.getString(R.string.channel_messages), NotificationManager.IMPORTANCE_HIGH))
+        manager.createNotificationChannel(
+            NotificationChannel(ONGOING_CALL_CHANNEL, context.getString(R.string.channel_ongoing_calls), NotificationManager.IMPORTANCE_DEFAULT).apply {
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+            },
+        )
     }
 
     fun connection(context: Context, state: String): Notification =
@@ -168,25 +227,73 @@ internal object Notifier {
     fun incomingCall(context: Context, threadId: Long, name: String) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CALL_CHANNEL, context.getString(R.string.channel_calls), NotificationManager.IMPORTANCE_HIGH).apply { setSound(null, null) })
-        val intent = open(context, threadId)
-        manager.notify(
-            CALL_ID,
-            Notification.Builder(context, CALL_CHANNEL)
-                .setSmallIcon(R.drawable.ic_stat_still)
-                .setContentTitle(name)
-                .setContentText(context.getString(R.string.incoming_call))
-                .setCategory(Notification.CATEGORY_CALL)
-                .setOngoing(true)
-                .setContentIntent(intent)
-                .setFullScreenIntent(intent, true)
-                .build(),
-        )
+        val fullScreen = openCall(context, answer = false)
+        val answerIntent = openCall(context, answer = true)
+        val declineIntent = callAction(context, CallActionReceiver.ACTION_DECLINE, REQ_DECLINE)
+        val caller = Person.Builder().setName(name.ifBlank { "Signal" }).setImportant(true).build()
+        val builder = Notification.Builder(context, CALL_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_still)
+            .setContentTitle(name)
+            .setContentText(context.getString(R.string.incoming_call))
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOngoing(true)
+            .setContentIntent(fullScreen)
+            .setFullScreenIntent(fullScreen, true)
+        if (answerIntent != null) {
+            builder.setStyle(Notification.CallStyle.forIncomingCall(caller, declineIntent, answerIntent))
+        }
+        manager.notify(CALL_ID, builder.build())
+    }
+
+    /** Ongoing CallStyle notification attached to [ConnectionService] while a voice call runs. */
+    fun ongoingCall(context: Context, call: CallState): Notification {
+        createChannels(context)
+        val caller = Person.Builder().setName(call.name.ifBlank { "Signal" }).setImportant(true).build()
+        val hangUpIntent = callAction(context, CallActionReceiver.ACTION_HANG_UP, REQ_HANG_UP)
+        val statusText = when (call.phase) {
+            CallPhase.Calling -> context.getString(R.string.call_calling)
+            CallPhase.Ringing -> context.getString(R.string.call_ringing)
+            CallPhase.Connecting -> context.getString(R.string.call_connecting)
+            else -> context.getString(R.string.ongoing_call)
+        }
+        val builder = Notification.Builder(context, ONGOING_CALL_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_still)
+            .setContentTitle(call.name.ifBlank { "Signal" })
+            .setContentText(statusText)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setStyle(Notification.CallStyle.forOngoingCall(caller, hangUpIntent))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openCall(context, answer = false))
+        val connectedAt = call.connectedAt
+        if (connectedAt != null) {
+            builder.setWhen(connectedAt).setShowWhen(true).setUsesChronometer(true)
+        }
+        return builder.build()
     }
 
     fun cancelCall(context: Context) = context.getSystemService(NotificationManager::class.java).cancel(CALL_ID)
 
     fun cancel(context: Context, threadId: Long) =
         context.getSystemService(NotificationManager::class.java).cancel(THREAD_ID_BASE + threadId.toInt())
+
+    private fun openCall(context: Context, answer: Boolean): PendingIntent? {
+        val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null
+        intent.putExtra(EXTRA_SHOW_CALL, true)
+        if (answer) intent.putExtra(EXTRA_ANSWER_CALL, true)
+        return PendingIntent.getActivity(
+            context, if (answer) REQ_ANSWER_CALL else REQ_SHOW_CALL, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun callAction(context: Context, action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(context, CallActionReceiver::class.java).setAction(action)
+        return PendingIntent.getBroadcast(
+            context, requestCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
 
     private fun open(context: Context, threadId: Long?): PendingIntent? {
         val intent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return null

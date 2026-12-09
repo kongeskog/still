@@ -116,4 +116,12 @@
     <string name="scan_hint">Richte die Kamera auf den Code, den Signal Desktop zeigt.</string>
     <string name="scan_starting">Kamera startet…</string>
     <string name="scan_unavailable">Die Kamera ließ sich nicht öffnen.</string>
+    <string name="call_ringtone">Klingelton</string>
+    <string name="system_default">Systemstandard</string>
+    <string name="silent">Stumm</string>
+    <string name="audio">Audio</string>
+    <string name="phone_earpiece">Telefon</string>
+    <string name="bluetooth">Bluetooth</string>
+    <string name="headset">Kopfhörer</string>
+    <string name="return_to_call">Zurück zum Anruf</string>
 </resources>

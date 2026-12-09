@@ -119,4 +119,9 @@
     <string name="call_ringtone">Call ringtone</string>
     <string name="system_default">System default</string>
     <string name="silent">Silent</string>
+    <string name="audio">Audio</string>
+    <string name="phone_earpiece">Phone</string>
+    <string name="bluetooth">Bluetooth</string>
+    <string name="headset">Headset</string>
+    <string name="return_to_call">Return to call</string>
 </resources>

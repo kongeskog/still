@@ -9,6 +9,10 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -49,8 +53,14 @@ import com.kongeskog.still.ui.DetailsScreen
 import com.kongeskog.still.ui.DetailsUi
 import com.kongeskog.still.ui.TimerScreen
 import com.kongeskog.still.ui.RenameScreen
+import com.kongeskog.still.ui.ActiveCallBar
+import com.kongeskog.still.ui.CallAudioKindUi
+import com.kongeskog.still.ui.CallAudioOption
+import com.kongeskog.still.ui.CallAudioScreen
 import com.kongeskog.still.ui.CallScreen
 import com.kongeskog.still.ui.CallUi
+import com.kongeskog.still.bridge.CallAudioKind
+import com.kongeskog.still.bridge.CallAudioRoute
 import com.kongeskog.still.bridge.CallPhase
 import com.kongeskog.still.bridge.CallRingtones
 import com.kongeskog.still.ui.RingtoneOption
@@ -122,7 +132,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         clearOpenCache(this)
         clearOutboxCache(this)
-        takeThread(intent)
+        takeIntent(intent)
         val client = SignalClient.get(this)
         AttachmentMedia.readBytes = client::readAttachmentBytes
         setContent {
@@ -153,6 +163,10 @@ class MainActivity : ComponentActivity() {
 
     /** Set when a notification is tapped; the conversation list opens that thread once. */
     private val requestedThread = mutableStateOf<Long?>(null)
+    /** Set when a call notification is tapped to bring the active call screen back to the front. */
+    private val requestedCall = mutableStateOf(false)
+    /** Set when the Answer button on an incoming-call notification is tapped. */
+    private val requestedAnswerCall = mutableStateOf(false)
     private var resumed = false
     private val recorder by lazy { VoiceRecorder(this) }
     private val player = VoicePlayer()
@@ -202,12 +216,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        takeThread(intent)
+        takeIntent(intent)
     }
 
-    private fun takeThread(intent: Intent?) {
+    private fun takeIntent(intent: Intent?) {
+        val showCall = intent?.getBooleanExtra(SignalClient.EXTRA_SHOW_CALL, false) == true
+        val answerCall = intent?.getBooleanExtra(SignalClient.EXTRA_ANSWER_CALL, false) == true
+        if (showCall) requestedCall.value = true
+        if (answerCall) requestedAnswerCall.value = true
         val id = intent?.getLongExtra(SignalClient.EXTRA_THREAD, 0L) ?: 0L
-        if (id > 0) requestedThread.value = id
+        if (id > 0 && !showCall) requestedThread.value = id
     }
 
     override fun onResume() {
@@ -267,30 +285,103 @@ class MainActivity : ComponentActivity() {
         var editing by remember { mutableStateOf<Pair<Long, Long>?>(null) }
 
         val call by client.call.collectAsState()
-        // A ringing call may show over the lock screen; nothing else may.
-        LaunchedEffect(call.phase != CallPhase.Idle) {
-            setShowWhenLocked(call.phase != CallPhase.Idle)
-            setTurnScreenOn(call.phase != CallPhase.Idle)
-        }
-        if (call.phase != CallPhase.Idle) {
-            val status = when (call.phase) {
-                CallPhase.Incoming -> getString(R.string.app_incoming_call)
-                CallPhase.Calling -> getString(R.string.app_calling)
-                CallPhase.Ringing -> getString(R.string.app_ringing)
-                CallPhase.Connecting -> getString(R.string.app_connecting)
-                else -> call.connectedAt?.let { elapsed(it) } ?: getString(R.string.app_connected)
+        var callMinimized by remember { mutableStateOf(false) }
+        var pickingAudio by remember { mutableStateOf(false) }
+        val wantCall by requestedCall
+        val wantAnswer by requestedAnswerCall
+        LaunchedEffect(call.phase) {
+            if (call.phase == CallPhase.Idle || call.phase == CallPhase.Incoming) {
+                callMinimized = false
+                pickingAudio = false
             }
-            BackHandler { }
+        }
+        LaunchedEffect(wantCall) {
+            if (wantCall) {
+                callMinimized = false
+                pickingAudio = false
+                requestedCall.value = false
+            }
+        }
+        LaunchedEffect(wantAnswer, call.phase) {
+            if (wantAnswer) {
+                requestedAnswerCall.value = false
+                if (call.phase == CallPhase.Incoming) {
+                    callMinimized = false
+                    pickingAudio = false
+                    withMicrophone(client::acceptCall)
+                }
+            }
+        }
+        LaunchedEffect(requested) {
+            if (requested != null && call.phase != CallPhase.Idle && call.phase != CallPhase.Incoming) {
+                callMinimized = true
+                pickingAudio = false
+            }
+        }
+        val showingCallScreen = call.phase != CallPhase.Idle && !callMinimized
+        // Only the full-screen call UI may show over the lock screen; minimized messages never may.
+        LaunchedEffect(showingCallScreen) {
+            setShowWhenLocked(showingCallScreen)
+            setTurnScreenOn(showingCallScreen)
+        }
+        val callStatus = if (call.phase == CallPhase.Idle) "" else when (call.phase) {
+            CallPhase.Incoming -> getString(R.string.app_incoming_call)
+            CallPhase.Calling -> getString(R.string.app_calling)
+            CallPhase.Ringing -> getString(R.string.app_ringing)
+            CallPhase.Connecting -> getString(R.string.app_connecting)
+            else -> call.connectedAt?.let { elapsed(it) } ?: getString(R.string.app_connected)
+        }
+        if (showingCallScreen) {
+            val hasMultipleAudio = call.audioRoutes.any { it.kind == CallAudioKind.Bluetooth || it.kind == CallAudioKind.Wired }
+            LaunchedEffect(hasMultipleAudio) {
+                if (!hasMultipleAudio) pickingAudio = false
+            }
+            if (pickingAudio && hasMultipleAudio && call.phase != CallPhase.Incoming) {
+                BackHandler { pickingAudio = false }
+                CallAudioScreen(
+                    options = call.audioRoutes.map { CallAudioOption(it.id, it.kind.toUi(), audioRouteLabel(it)) },
+                    selectedId = call.audioRoute.id,
+                    onSelect = { id ->
+                        client.setCallAudioRoute(id)
+                        pickingAudio = false
+                    },
+                    onBack = { pickingAudio = false },
+                )
+                return
+            }
+            val minimize: (() -> Unit)? = if (call.phase == CallPhase.Incoming) null else ({ callMinimized = true; pickingAudio = false })
+            BackHandler { minimize?.invoke() }
             CallScreen(
-                CallUi(call.name, status, call.phase == CallPhase.Incoming, call.muted, call.speaker),
+                CallUi(
+                    name = call.name,
+                    status = callStatus,
+                    incoming = call.phase == CallPhase.Incoming,
+                    muted = call.muted,
+                    audioKind = call.audioRoute.kind.toUi(),
+                    audioLabel = audioRouteLabel(call.audioRoute),
+                    hasMultipleAudio = hasMultipleAudio,
+                ),
                 onAnswer = { withMicrophone(client::acceptCall) },
                 onEnd = client::endCall,
                 onMute = client::setCallMuted,
-                onSpeaker = client::setCallSpeaker,
+                onAudio = {
+                    if (hasMultipleAudio) pickingAudio = true
+                    else client.setCallSpeaker(call.audioRoute.kind != CallAudioKind.Speaker)
+                },
+                onMinimize = minimize,
             )
             return
         }
 
+        Column(Modifier.fillMaxSize()) {
+            if (call.phase != CallPhase.Idle) {
+                ActiveCallBar(
+                    name = call.name,
+                    status = callStatus,
+                    onReturn = { callMinimized = false; pickingAudio = false },
+                )
+            }
+            Box(Modifier.weight(1f).fillMaxWidth()) {
         when (top) {
             Nav.Archived -> {
                 val archivedThreads by remember { client.threads(archived = true) }.collectAsState(lastArchived)
@@ -344,6 +435,7 @@ class MainActivity : ComponentActivity() {
             is Nav.Chat -> Conversation(
                 client, top.thread, settings,
                 initialThread = threads.firstOrNull { it.id == top.thread },
+                inCall = call.phase != CallPhase.Idle,
                 replyTo = reply?.takeIf { it.first == top.thread }?.second,
                 onReplyDone = { reply = null },
                 editing = editing?.takeIf { it.first == top.thread }?.second,
@@ -470,7 +562,7 @@ class MainActivity : ComponentActivity() {
                 onBack = pop,
                 onRead = { text -> pop(); push(Nav.LinkConfirm(text)) },
                 onUnavailable = {
-                    android.widget.Toast.makeText(this, getString(com.kongeskog.still.ui.R.string.scan_unavailable), android.widget.Toast.LENGTH_LONG).show()
+                    android.widget.Toast.makeText(this@MainActivity, getString(com.kongeskog.still.ui.R.string.scan_unavailable), android.widget.Toast.LENGTH_LONG).show()
                     pop()
                 },
             )
@@ -506,6 +598,22 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+            }
+        }
+    }
+
+    private fun CallAudioKind.toUi(): CallAudioKindUi = when (this) {
+        CallAudioKind.Earpiece -> CallAudioKindUi.Earpiece
+        CallAudioKind.Speaker -> CallAudioKindUi.Speaker
+        CallAudioKind.Bluetooth -> CallAudioKindUi.Bluetooth
+        CallAudioKind.Wired -> CallAudioKindUi.Wired
+    }
+
+    private fun audioRouteLabel(route: CallAudioRoute): String = when (route.kind) {
+        CallAudioKind.Earpiece -> getString(com.kongeskog.still.ui.R.string.phone_earpiece)
+        CallAudioKind.Speaker -> getString(com.kongeskog.still.ui.R.string.speaker)
+        CallAudioKind.Bluetooth -> route.name.ifBlank { getString(com.kongeskog.still.ui.R.string.bluetooth) }
+        CallAudioKind.Wired -> route.name.ifBlank { getString(com.kongeskog.still.ui.R.string.headset) }
     }
 
     private val lastThread = HashMap<Long, com.kongeskog.still.bridge.ThreadSummary>()
@@ -517,6 +625,7 @@ class MainActivity : ComponentActivity() {
     private fun Conversation(
         client: SignalClient, id: Long, settings: Settings,
         initialThread: com.kongeskog.still.bridge.ThreadSummary? = null,
+        inCall: Boolean = false,
         replyTo: Long?, onReplyDone: () -> Unit, editing: Long?, onEditDone: () -> Unit,
         onBack: () -> Unit, onDetails: () -> Unit, onMessage: (Long) -> Unit, onPhoto: (String) -> Unit,
     ) {
@@ -630,7 +739,7 @@ class MainActivity : ComponentActivity() {
                 else microphone.launch(Manifest.permission.RECORD_AUDIO)
             },
             onRecordCancel = recorder::cancel,
-            onCall = if (!current.isGroup && !current.isSelf) { { withMicrophone { ConnectionService.start(this); client.startCall(id) } } } else null,
+            onCall = if (!current.isGroup && !current.isSelf && !inCall) { { withMicrophone { ConnectionService.start(this); client.startCall(id) } } } else null,
             conversationKey = id,
             onRecordSend = {
                 recorder.finish()?.let { file -> client.enqueueFile(id, file.path, "audio/aac", null, voiceNote = true) }

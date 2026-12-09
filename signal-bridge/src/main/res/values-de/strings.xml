@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="channel_calls">Anrufe</string>
+    <string name="channel_ongoing_calls">Laufende Anrufe</string>
     <string name="channel_connection">Verbindung</string>
     <string name="channel_connection_description">Wird angezeigt, solange Still mit Signal verbunden ist</string>
     <string name="channel_messages">Nachrichten</string>
     <string name="incoming_call">Eingehender Anruf</string>
+    <string name="ongoing_call">Laufender Anruf</string>
+    <string name="call_calling">Anrufen…</string>
+    <string name="call_ringing">Klingelt…</string>
+    <string name="call_connecting">Verbinde…</string>
 </resources>

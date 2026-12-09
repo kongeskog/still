@@ -2,11 +2,14 @@ package com.kongeskog.still.bridge
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import com.kongeskog.still.bridge.rust.FfiCallHangupKind
 import com.kongeskog.still.bridge.rust.FfiIncomingCall
@@ -31,6 +34,16 @@ import java.util.concurrent.Executors
 
 enum class CallPhase { Idle, Incoming, Calling, Ringing, Connecting, Active }
 
+enum class CallAudioKind { Earpiece, Speaker, Bluetooth, Wired }
+
+/** One audio output endpoint available during a voice call. */
+data class CallAudioRoute(
+    val id: Int,
+    val kind: CallAudioKind,
+    /** Hardware/device name when known (e.g. Bluetooth headphones); empty for built-in routes. */
+    val name: String = "",
+)
+
 /** The one call Still can be in. [connectedAt] is set once both sides can hear each other. */
 data class CallState(
     val phase: CallPhase = CallPhase.Idle,
@@ -39,7 +52,12 @@ data class CallState(
     val connectedAt: Long? = null,
     val muted: Boolean = false,
     val speaker: Boolean = false,
+    val audioRoute: CallAudioRoute = CallAudioRoute(ID_EARPIECE_FALLBACK, CallAudioKind.Earpiece),
+    val audioRoutes: List<CallAudioRoute> = emptyList(),
 )
+
+private const val ID_EARPIECE_FALLBACK = -1
+private const val ID_SPEAKER_FALLBACK = -2
 
 /**
  * One-to-one voice calls on Signal's calling engine, RingRTC.
@@ -67,9 +85,17 @@ internal class Calls(
     private val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "still-call-io").apply { isDaemon = true } }
 
     private val audio = context.getSystemService(AudioManager::class.java)
-    private val callWakeLock = context.getSystemService(PowerManager::class.java)
+    private val power = context.getSystemService(PowerManager::class.java)
+    private val callWakeLock = power
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "still:call")
         .apply { setReferenceCounted(false) }
+    private val proximityWakeLock: PowerManager.WakeLock? =
+        if (power.isWakeLockLevelSupported(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+            power.newWakeLock(PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK, "still:proximity")
+                .apply { setReferenceCounted(false) }
+        } else {
+            null
+        }
     private val audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         .setAudioAttributes(
             AudioAttributes.Builder()
@@ -79,6 +105,31 @@ internal class Calls(
         )
         .setOnAudioFocusChangeListener { }
         .build()
+
+    private var audioMonitoring = false
+    private var lastRouteSetAt = 0L
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            executor.execute { onAudioTopologyChanged(devicesAdded = true) }
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            executor.execute { onAudioTopologyChanged(devicesAdded = false) }
+        }
+    }
+
+    private val communicationDeviceListener = AudioManager.OnCommunicationDeviceChangedListener { device ->
+        if (state.phase !in ACTIVE_AUDIO_PHASES) return@OnCommunicationDeviceChangedListener
+        if (device == null) return@OnCommunicationDeviceChangedListener
+        // Ignore transient callbacks while Bluetooth SCO finishes negotiating our explicit selection.
+        if (SystemClock.elapsedRealtime() - lastRouteSetAt < 2000L && device.id != state.audioRoute.id) return@OnCommunicationDeviceChangedListener
+        val routes = queryAudioRoutes()
+        val matched = routes.firstOrNull { it.id == device.id } ?: classifyAudioDevice(device) ?: return@OnCommunicationDeviceChangedListener
+        if (matched != state.audioRoute || routes != state.audioRoutes) {
+            update { it.copy(audioRoute = matched, audioRoutes = routes, speaker = matched.kind == CallAudioKind.Speaker) }
+        }
+    }
 
     private val manager: CallManager? = try {
         CallManager.initialize(context, EngineLog, emptyMap())
@@ -95,7 +146,29 @@ internal class Calls(
 
     private fun update(change: (CallState) -> CallState) {
         state = change(state)
+        updateProximityWakeLock(state.phase, state.audioRoute)
         onState(state)
+    }
+
+    /** Turns the screen off near the user's cheek when audio is routed to the earpiece. */
+    private fun updateProximityWakeLock(phase: CallPhase, route: CallAudioRoute) {
+        val lock = proximityWakeLock ?: return
+        val shouldHold = phase in ACTIVE_AUDIO_PHASES && route.kind == CallAudioKind.Earpiece
+        if (shouldHold) {
+            if (!lock.isHeld) {
+                try {
+                    lock.acquire(2 * 3600_000L)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Proximity wake lock acquire failed: ${t.javaClass.simpleName}")
+                }
+            }
+        } else if (lock.isHeld) {
+            try {
+                lock.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Proximity wake lock release failed: ${t.javaClass.simpleName}")
+            }
+        }
     }
 
     private fun run(what: String, block: (CallManager) -> Unit) = executor.execute {
@@ -190,8 +263,20 @@ internal class Calls(
         if (info.aci == selfAci || info.blocked) return@execute
         val remote = Peer(info.aci, threadId, info.name, CallId(SecureRandom().nextLong()))
         peer = remote
-        configureCallAudio(speaker = false)
-        update { CallState(CallPhase.Calling, threadId, remote.name) }
+        startAudioMonitoring()
+        val routes = queryAudioRoutes()
+        val initialRoute = preferredRoute(routes)
+        configureCallAudio(initialRoute)
+        update {
+            CallState(
+                phase = CallPhase.Calling,
+                threadId = threadId,
+                name = remote.name,
+                speaker = initialRoute.kind == CallAudioKind.Speaker,
+                audioRoute = initialRoute,
+                audioRoutes = routes,
+            )
+        }
         try {
             engine.call(remote, CallManager.CallMediaType.AUDIO_CALL, selfDeviceId)
         } catch (t: Throwable) {
@@ -204,8 +289,19 @@ internal class Calls(
         val engine = manager ?: run { ended(); return@execute }
         val remote = peer ?: return@execute
         stopRinging()
-        configureCallAudio(speaker = state.speaker)
-        update { it.copy(phase = CallPhase.Connecting) }
+        Notifier.cancelCall(context)
+        startAudioMonitoring()
+        val routes = queryAudioRoutes()
+        val initialRoute = preferredRoute(routes)
+        configureCallAudio(initialRoute)
+        update {
+            it.copy(
+                phase = CallPhase.Connecting,
+                speaker = initialRoute.kind == CallAudioKind.Speaker,
+                audioRoute = initialRoute,
+                audioRoutes = routes,
+            )
+        }
         try {
             engine.acceptCall(remote.callId)
         } catch (t: Throwable) {
@@ -236,45 +332,186 @@ internal class Calls(
     }
 
     fun setSpeaker(on: Boolean) = executor.execute {
-        applySpeakerRouting(on)
-        update { it.copy(speaker = on) }
+        if (state.phase !in ACTIVE_AUDIO_PHASES) return@execute
+        val routes = queryAudioRoutes()
+        val target = if (on) {
+            routes.firstOrNull { it.kind == CallAudioKind.Speaker }
+                ?: CallAudioRoute(ID_SPEAKER_FALLBACK, CallAudioKind.Speaker)
+        } else {
+            routes.firstOrNull { it.kind == CallAudioKind.Earpiece }
+                ?: routes.firstOrNull { it.kind != CallAudioKind.Speaker }
+                ?: CallAudioRoute(ID_EARPIECE_FALLBACK, CallAudioKind.Earpiece)
+        }
+        applyAudioRoute(target)
+        update { it.copy(speaker = target.kind == CallAudioKind.Speaker, audioRoute = target, audioRoutes = routes) }
+    }
+
+    fun setAudioRoute(deviceId: Int) = executor.execute {
+        if (state.phase !in ACTIVE_AUDIO_PHASES) return@execute
+        val routes = queryAudioRoutes()
+        val target = routes.firstOrNull { it.id == deviceId } ?: return@execute
+        applyAudioRoute(target)
+        update { it.copy(speaker = target.kind == CallAudioKind.Speaker, audioRoute = target, audioRoutes = routes) }
     }
 
     fun close() = executor.execute {
         if (peer != null || state.phase != CallPhase.Idle) {
             try { manager?.hangup() } catch (_: Throwable) { }
             ended()
+        } else {
+            stopAudioMonitoring()
+            proximityWakeLock?.let { lock ->
+                if (lock.isHeld) runCatching { lock.release(PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY) }
+            }
         }
         try { manager?.close() } catch (_: Throwable) { }
         signalingExecutor.shutdown()
         ioExecutor.shutdown()
     }
 
-    private fun configureCallAudio(speaker: Boolean) {
-        audio.requestAudioFocus(audioFocusRequest)
-        audio.mode = AudioManager.MODE_IN_COMMUNICATION
-        applySpeakerRouting(speaker)
+    private fun startAudioMonitoring() {
+        if (audioMonitoring) return
+        audioMonitoring = true
+        try {
+            audio.registerAudioDeviceCallback(audioDeviceCallback, null)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Could not register audio device callback: ${t.javaClass.simpleName}")
+        }
+        try {
+            audio.addOnCommunicationDeviceChangedListener(executor, communicationDeviceListener)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Could not register communication device listener: ${t.javaClass.simpleName}")
+        }
     }
 
-    private fun applySpeakerRouting(speaker: Boolean) {
+    private fun stopAudioMonitoring() {
+        if (!audioMonitoring) return
+        audioMonitoring = false
+        runCatching { audio.unregisterAudioDeviceCallback(audioDeviceCallback) }
+        runCatching { audio.removeOnCommunicationDeviceChangedListener(communicationDeviceListener) }
+    }
+
+    private fun classifyAudioDevice(info: AudioDeviceInfo): CallAudioRoute? {
+        val kind = when (info.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> CallAudioKind.Earpiece
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> CallAudioKind.Speaker
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_HEARING_AID -> CallAudioKind.Bluetooth
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_HEADSET -> CallAudioKind.Wired
+            else -> return null
+        }
+        val label = if (kind == CallAudioKind.Bluetooth || info.type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+            info.productName?.toString()?.trim().orEmpty()
+                .takeUnless { it.equals(Build.MODEL, ignoreCase = true) || it.equals(Build.PRODUCT, ignoreCase = true) }
+                .orEmpty()
+        } else {
+            ""
+        }
+        return CallAudioRoute(id = info.id, kind = kind, name = label)
+    }
+
+    private fun queryAudioRoutes(): List<CallAudioRoute> {
+        val devices = try {
+            audio.availableCommunicationDevices
+        } catch (t: Throwable) {
+            Log.w(TAG, "Querying communication devices failed: ${t.javaClass.simpleName}")
+            emptyList()
+        }
+        var earpiece: CallAudioRoute? = null
+        var speaker: CallAudioRoute? = null
+        val wired = LinkedHashMap<String, CallAudioRoute>()
+        val bluetooth = LinkedHashMap<String, Pair<Int, CallAudioRoute>>()
+        for (info in devices) {
+            val route = classifyAudioDevice(info) ?: continue
+            when (route.kind) {
+                CallAudioKind.Earpiece -> if (earpiece == null) earpiece = route
+                CallAudioKind.Speaker -> if (speaker == null) speaker = route
+                CallAudioKind.Wired -> {
+                    val key = info.address.takeIf { it.isNotBlank() } ?: "${info.type}:${info.id}"
+                    wired.putIfAbsent(key, route)
+                }
+                CallAudioKind.Bluetooth -> {
+                    val key = info.address.takeIf { it.isNotBlank() } ?: "bt:${info.id}"
+                    val existing = bluetooth[key]
+                    // Prefer classic HFP/SCO over BLE when both expose the same headset address.
+                    if (existing == null || (info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO && existing.first != AudioDeviceInfo.TYPE_BLUETOOTH_SCO)) {
+                        bluetooth[key] = info.type to route
+                    }
+                }
+            }
+        }
+        val result = ArrayList<CallAudioRoute>(4)
+        result += earpiece ?: CallAudioRoute(ID_EARPIECE_FALLBACK, CallAudioKind.Earpiece)
+        result += speaker ?: CallAudioRoute(ID_SPEAKER_FALLBACK, CallAudioKind.Speaker)
+        result += wired.values
+        result += bluetooth.values.map { it.second }
+        return result
+    }
+
+    private fun preferredRoute(routes: List<CallAudioRoute>): CallAudioRoute =
+        routes.firstOrNull { it.kind == CallAudioKind.Bluetooth }
+            ?: routes.firstOrNull { it.kind == CallAudioKind.Wired }
+            ?: routes.firstOrNull { it.kind == CallAudioKind.Earpiece }
+            ?: routes.firstOrNull { it.kind == CallAudioKind.Speaker }
+            ?: CallAudioRoute(ID_EARPIECE_FALLBACK, CallAudioKind.Earpiece)
+
+    private fun onAudioTopologyChanged(devicesAdded: Boolean) {
+        if (state.phase !in ACTIVE_AUDIO_PHASES) return
+        val prevIds = state.audioRoutes.map { it.id }.toSet()
+        val routes = queryAudioRoutes()
+        val newlyConnectedHeadset = if (devicesAdded) {
+            routes.firstOrNull {
+                it.id !in prevIds && (it.kind == CallAudioKind.Bluetooth || it.kind == CallAudioKind.Wired)
+            }
+        } else {
+            null
+        }
+        val activeStillPresent = routes.any { it.id == state.audioRoute.id }
+        val nextRoute = when {
+            newlyConnectedHeadset != null -> {
+                applyAudioRoute(newlyConnectedHeadset)
+                newlyConnectedHeadset
+            }
+            !activeStillPresent -> {
+                val fallback = preferredRoute(routes)
+                applyAudioRoute(fallback)
+                fallback
+            }
+            else -> routes.first { it.id == state.audioRoute.id }
+        }
+        update { it.copy(audioRoute = nextRoute, audioRoutes = routes, speaker = nextRoute.kind == CallAudioKind.Speaker) }
+    }
+
+    private fun configureCallAudio(route: CallAudioRoute) {
+        audio.requestAudioFocus(audioFocusRequest)
+        audio.mode = AudioManager.MODE_IN_COMMUNICATION
+        applyAudioRoute(route)
+    }
+
+    private fun applyAudioRoute(route: CallAudioRoute) {
+        lastRouteSetAt = SystemClock.elapsedRealtime()
         try {
-            if (speaker) {
-                val device = audio.availableCommunicationDevices
-                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                if (device != null) {
-                    audio.setCommunicationDevice(device)
-                } else {
+            val device = audio.availableCommunicationDevices.firstOrNull { it.id == route.id }
+            if (device != null) {
+                val ok = audio.setCommunicationDevice(device)
+                Log.i(TAG, "Audio route kind=${route.kind} ok=$ok")
+                if (!ok && (route.kind == CallAudioKind.Speaker || route.kind == CallAudioKind.Earpiece)) {
                     @Suppress("DEPRECATION")
-                    audio.isSpeakerphoneOn = true
+                    audio.isSpeakerphoneOn = route.kind == CallAudioKind.Speaker
                 }
             } else {
                 audio.clearCommunicationDevice()
                 @Suppress("DEPRECATION")
-                audio.isSpeakerphoneOn = false
+                audio.isSpeakerphoneOn = route.kind == CallAudioKind.Speaker
+                Log.i(TAG, "Audio route fallback kind=${route.kind}")
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "Audio routing failed for kind=${route.kind}: ${t.javaClass.simpleName}")
             @Suppress("DEPRECATION")
-            audio.isSpeakerphoneOn = speaker
+            audio.isSpeakerphoneOn = route.kind == CallAudioKind.Speaker
         }
     }
 
@@ -341,9 +578,20 @@ internal class Calls(
                 }
                 CallManager.CallEvent.LOCAL_CONNECTED, CallManager.CallEvent.REMOTE_CONNECTED -> {
                     stopRinging()
-                    configureCallAudio(speaker = state.speaker)
+                    startAudioMonitoring()
+                    val routes = queryAudioRoutes()
+                    val active = routes.firstOrNull { it.id == state.audioRoute.id } ?: preferredRoute(routes)
+                    configureCallAudio(active)
                     try { manager?.setAudioEnable(!state.muted) } catch (_: Throwable) { }
-                    if (state.connectedAt == null) update { it.copy(phase = CallPhase.Active, connectedAt = System.currentTimeMillis()) }
+                    update {
+                        it.copy(
+                            phase = CallPhase.Active,
+                            connectedAt = it.connectedAt ?: System.currentTimeMillis(),
+                            speaker = active.kind == CallAudioKind.Speaker,
+                            audioRoute = active,
+                            audioRoutes = routes,
+                        )
+                    }
                 }
                 else -> Unit
             }
@@ -360,10 +608,13 @@ internal class Calls(
 
     private fun ended() {
         stopRinging()
+        stopAudioMonitoring()
         Notifier.cancelCall(context)
-        applySpeakerRouting(false)
-        audio.mode = AudioManager.MODE_NORMAL
-        audio.abandonAudioFocusRequest(audioFocusRequest)
+        runCatching { audio.clearCommunicationDevice() }
+        @Suppress("DEPRECATION")
+        runCatching { audio.isSpeakerphoneOn = false }
+        runCatching { audio.mode = AudioManager.MODE_NORMAL }
+        runCatching { audio.abandonAudioFocusRequest(audioFocusRequest) }
         if (callWakeLock.isHeld) callWakeLock.release()
         peer = null
         update { CallState() }
@@ -480,5 +731,6 @@ internal class Calls(
 
     private companion object {
         const val TAG = "StillCall"
+        val ACTIVE_AUDIO_PHASES = setOf(CallPhase.Calling, CallPhase.Ringing, CallPhase.Connecting, CallPhase.Active)
     }
 }

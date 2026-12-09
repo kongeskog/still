@@ -52,3 +52,45 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
+
+  android:
+    name: Android (debug build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache boltffi binary
+        id: boltffi_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/boltffi
+          key: ${{ runner.os }}-boltffi-0.32.1
+
+      - name: Install boltffi 0.32.1
+        if: steps.boltffi_cache.outputs.cache-hit != 'true'
+        run: cargo install boltffi_cli --version 0.32.1 --locked
+
+      - name: Generate Kotlin FFI bindings
+        working-directory: rust/crates/still-ffi
+        run: boltffi generate kotlin
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Install Android SDK & NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.1.12297006" "build-tools;34.0.0" "platforms;android-35" > /dev/null
+
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --console=plain
