@@ -67,6 +67,8 @@ pub struct Directory {
     store: StillStore,
     transport: Arc<SignalTransport>,
     last_storage_check_ms: AtomicI64,
+    /// Another device announced a change that has not been read yet.
+    storage_changed: AtomicBool,
     refresh_in_flight: AtomicBool,
     refresh_pending: AtomicBool,
     credentials: Mutex<Option<DailyAuthCredentials>>,
@@ -78,6 +80,7 @@ impl Directory {
             store,
             transport,
             last_storage_check_ms: AtomicI64::new(0),
+            storage_changed: AtomicBool::new(false),
             refresh_in_flight: AtomicBool::new(false),
             refresh_pending: AtomicBool::new(false),
             credentials: Mutex::new(None),
@@ -120,21 +123,40 @@ impl Directory {
         }
     }
 
-    /// Reads Signal's Storage Service if at least 6 hours have elapsed since the last check.
+    /// Makes the next refresh read the Storage Service, however recent the last check was.
+    pub fn note_storage_changed(&self) {
+        self.storage_changed.store(true, Ordering::Release);
+    }
+
+    /// Whether the Storage Service should be read now. Takes the announced change, so that one
+    /// arriving during the read counts for the next pass.
+    fn take_storage_due(&self, now: i64) -> bool {
+        let announced = self.storage_changed.swap(false, Ordering::AcqRel);
+        let last = self.last_storage_check_ms.load(Ordering::Relaxed);
+        announced || last <= 0 || now.saturating_sub(last) >= STORAGE_CHECK_EVERY_MS
+    }
+
+    /// Reads Signal's Storage Service when another device announced a change, or if at least
+    /// 6 hours have elapsed since the last check.
     pub async fn refresh_storage_if_due(&self, auth_ws: &ChatConnection) -> Result<()> {
         let now = now_millis();
-        let last = self.last_storage_check_ms.load(Ordering::Relaxed);
-        if last > 0 && now.saturating_sub(last) < STORAGE_CHECK_EVERY_MS {
+        if !self.take_storage_due(now) {
             return Ok(());
         }
-        self.refresh_storage_force(auth_ws).await
+        let read = self.read_storage(auth_ws, now).await;
+        if read.is_err() {
+            self.note_storage_changed(); // try again on the next refresh
+        }
+        read
     }
 
     /// Reads Signal's Storage Service immediately (bypassing the 6-hour throttle), e.g. upon
-    /// receiving `SyncMessage.FetchLatest(STORAGE_MANIFEST)` from another device.
+    /// opening the Calls tab or receiving `SyncMessage.FetchLatest(STORAGE_MANIFEST)`.
     pub async fn refresh_storage_force(&self, auth_ws: &ChatConnection) -> Result<()> {
-        let now = now_millis();
+        self.read_storage(auth_ws, now_millis()).await
+    }
 
+    async fn read_storage(&self, auth_ws: &ChatConnection, now: i64) -> Result<()> {
         let (master_key, stored_version) = self.store.with_conn(|conn| {
             let acct = AccountDao::new(conn);
             Ok((acct.master_key()?, acct.get_i64(keys::STORAGE_VERSION)?))
@@ -1162,5 +1184,34 @@ fn error_category(e: &CoreError) -> &'static str {
     match e {
         CoreError::Store(_) => "store",
         CoreError::Signal(se) => signal_error_category(se),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_announced_storage_change_is_read_without_waiting() {
+        let db = std::env::temp_dir().join(format!("still-due-{}.db", std::process::id()));
+        let store = StillStore::open(&db, &[0x44; 32]).unwrap();
+        let directory = Directory::new(store, Arc::new(SignalTransport::production().unwrap()));
+        let now = now_millis();
+
+        assert!(directory.take_storage_due(now), "never checked");
+        directory
+            .last_storage_check_ms
+            .store(now, Ordering::Relaxed);
+        assert!(!directory.take_storage_due(now + 1));
+
+        directory.note_storage_changed();
+        assert!(directory.take_storage_due(now + 1));
+        assert!(!directory.take_storage_due(now + 1), "read once");
+
+        assert!(directory.take_storage_due(now + STORAGE_CHECK_EVERY_MS));
+        drop(directory);
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", db.display()));
+        }
     }
 }

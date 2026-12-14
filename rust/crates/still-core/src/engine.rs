@@ -2296,6 +2296,21 @@ impl EventSink for EngineBridgeSink {
         });
     }
 
+    fn on_storage_changed(&self) {
+        let Some(sess) = self.session() else {
+            return;
+        };
+        // Noted first: without a connection the next refresh picks it up.
+        sess.directory.note_storage_changed();
+        let events = Arc::clone(&self.events);
+        self.runtime_handle.spawn(async move {
+            if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                sess.directory.refresh(&auth_ws).await;
+                events.on_data_changed();
+            }
+        });
+    }
+
     fn on_messages_filed(&self) {
         self.events.on_data_changed();
         let Some(sess) = self.session() else {
