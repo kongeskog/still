@@ -84,7 +84,7 @@ import com.mudita.mmd.components.text_field.TextFieldDefaultsMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
 import kotlinx.coroutines.delay
 
-data class ThreadItem(val id: Long, val title: String, val snippet: String, val time: String, val unread: Int)
+data class ThreadItem(val id: Long, val title: String, val snippet: String, val time: String, val unread: Int, val pinned: Boolean = false)
 
 /** Top-level destinations in Still's bottom navigation bar, mirroring Signal's Messages / Calls split. */
 enum class HomeTab { Messages, Calls }
@@ -182,7 +182,12 @@ fun ConversationListScreen(
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    DottedDivider()
+                    // Pinned conversations come first; a solid rule closes them off from the rest.
+                    if (thread.pinned && threads.getOrNull(i + 1)?.pinned != true) {
+                        HorizontalDividerMMD(Modifier.padding(horizontal = 16.dp), thickness = 3.dp)
+                    } else {
+                        DottedDivider()
+                    }
                 }
                 if (archived > 0) item(key = "archived") { NavRow(stringResource(R.string.archived), "$archived", onArchived) }
             }
