@@ -15,7 +15,6 @@ import kotlinx.coroutines.withContext
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,10 +43,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,7 +54,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -72,7 +68,6 @@ import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldDefaultsMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 data class ThreadItem(val id: Long, val title: String, val snippet: String, val time: String, val unread: Int)
 
@@ -186,9 +181,7 @@ fun ConversationScreen(
     conversationKey: Any = title,
     onSend: ((String) -> Unit)?,
 ) {
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = (messages.size - 1).coerceAtLeast(0))
-    val scope = rememberCoroutineScope()
-    var height by remember { mutableIntStateOf(0) }
+    val list = rememberLazyListState()
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     // A tap on the messages closes the keyboard; a drag still scrolls.
@@ -200,7 +193,7 @@ fun ConversationScreen(
         detectTapGestures { dismissKeyboard() }
     }
     LaunchedEffect(messages.lastOrNull()?.id) {
-        if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex, Int.MAX_VALUE / 2)
+        if (messages.isNotEmpty()) list.scrollToItem(0)
     }
 
     Screen(title, onBack, label, onTitle = onDetails, actions = {
@@ -211,24 +204,16 @@ fun ConversationScreen(
             Spacer(Modifier.weight(1f).fillMaxWidth().then(tapToDismiss))
         } else {
             LazyColumn(
-                modifier = Modifier.weight(1f).fillMaxWidth().then(tapToDismiss).onSizeChanged { size ->
-                    // The keyboard takes height from the bottom; keep the newest text in view.
-                    val lost = height - size.height
-                    height = size.height
-                    if (lost > 0) scope.launch { list.scrollBy(lost.toFloat()) }
-                },
+                modifier = Modifier.weight(1f).fillMaxWidth().then(tapToDismiss),
                 state = list,
+                // Laid out from the newest message up, so that it stays in view when the keyboard
+                // opens, a photo finishes loading or a reaction arrives.
+                reverseLayout = true,
                 contentPadding = PaddingValues(12.dp, 12.dp),
                 verticalArrangement = Arrangement.spacedBy(0.dp, Alignment.Bottom),
             ) {
-                if (onLoadEarlier != null) {
-                    item(key = "earlier") {
-                        Box(Modifier.fillMaxWidth().height(48.dp).clickable(onClick = onLoadEarlier), contentAlignment = Alignment.Center) {
-                            TextMMD(stringResource(R.string.load_earlier), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-                items(messages.size, key = { messages[it].id }) { index ->
+                items(messages.size, key = { messages[messages.lastIndex - it].id }) { fromNewest ->
+                    val index = messages.lastIndex - fromNewest
                     val item = messages[index]
                     val topGap = when {
                         index == 0 -> 0.dp
@@ -236,6 +221,13 @@ fun ConversationScreen(
                         else -> 16.dp
                     }
                     Bubble(item, showSenders, largeText, playing, topGap, onMessage, onRetry, onAttachment, dismissKeyboard)
+                }
+                if (onLoadEarlier != null) {
+                    item(key = "earlier") {
+                        Box(Modifier.fillMaxWidth().height(48.dp).clickable(onClick = onLoadEarlier), contentAlignment = Alignment.Center) {
+                            TextMMD(stringResource(R.string.load_earlier), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         }
