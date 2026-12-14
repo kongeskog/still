@@ -653,7 +653,7 @@ impl StillEngine {
                 )
                 .await;
                 if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                    sess.directory.refresh(&auth_ws).await;
+                    sess.directory.refresh(&sess.send_queue, &auth_ws).await;
                     sess.send_notify.notify_one();
                     let _ = sess.attachments.fetch_new().await;
                     events.on_data_changed();
@@ -1316,9 +1316,24 @@ impl StillEngine {
     }
 
     pub fn set_pinned(&self, thread_id: i64, pinned: bool) -> Result<()> {
-        self.store
-            .with_conn(|c| ChatDao::new(c).set_pinned(thread_id, pinned))?;
+        self.store.transaction(|c| {
+            let dao = ChatDao::new(c);
+            dao.set_pinned(thread_id, pinned)?;
+            dao.add_pending_pin(thread_id, pinned)
+        })?;
         self.events.on_data_changed();
+
+        // Without a connection, the refresh after connecting passes it on.
+        if let Some(sess) = self.running_session() {
+            sess.directory.retry_pins_now();
+            let events = Arc::clone(&self.events);
+            self.runtime.spawn(async move {
+                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                    sess.directory.refresh(&sess.send_queue, &auth_ws).await;
+                    events.on_data_changed();
+                }
+            });
+        }
         Ok(())
     }
 
@@ -2112,11 +2127,12 @@ impl EventSink for EngineBridgeSink {
             let sess = Arc::clone(&sess);
             async move {
                 if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                    sess.directory.retry_pins_now();
                     let _ = sess
                         .directory
                         .request_contacts_if_due(&sess.send_queue, &auth_ws)
                         .await;
-                    sess.directory.refresh(&auth_ws).await;
+                    sess.directory.refresh(&sess.send_queue, &auth_ws).await;
                     sess.send_notify.notify_one();
                     events.on_data_changed();
                 }
@@ -2196,7 +2212,7 @@ impl EventSink for EngineBridgeSink {
             let events = Arc::clone(&self.events);
             self.runtime_handle.spawn(async move {
                 if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                    sess.directory.refresh(&auth_ws).await;
+                    sess.directory.refresh(&sess.send_queue, &auth_ws).await;
                     sess.send_notify.notify_one();
                     let _ = sess.attachments.fetch_new().await;
                     events.on_data_changed();
@@ -2305,7 +2321,7 @@ impl EventSink for EngineBridgeSink {
         let events = Arc::clone(&self.events);
         self.runtime_handle.spawn(async move {
             if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                sess.directory.refresh(&auth_ws).await;
+                sess.directory.refresh(&sess.send_queue, &auth_ws).await;
                 events.on_data_changed();
             }
         });
@@ -2329,7 +2345,7 @@ impl EventSink for EngineBridgeSink {
             if has_unfetched_groups
                 && let Some(auth_ws) = sess.receive_loop.active_connection().await
             {
-                sess.directory.refresh(&auth_ws).await;
+                sess.directory.refresh(&sess.send_queue, &auth_ws).await;
                 sess.send_notify.notify_one();
                 events.on_data_changed();
             }

@@ -978,6 +978,45 @@ impl<'a> ChatDao<'a> {
         Ok(())
     }
 
+    /// Notes that the account still has to learn about a pin set or removed here.
+    pub fn add_pending_pin(&self, thread_id: i64, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pending_pin (threadId, pinned) VALUES (?1, ?2)",
+            params![thread_id, pinned as i32],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_pins(&self) -> Result<Vec<(i64, bool)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT threadId, pinned FROM pending_pin ORDER BY threadId")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, i32>(1)? != 0)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forgets a pending pin, unless it was changed again in the meantime.
+    pub fn remove_pending_pin(&self, thread_id: i64, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_pin WHERE threadId = ?1 AND pinned = ?2",
+            params![thread_id, pinned as i32],
+        )?;
+        Ok(())
+    }
+
+    /// Puts pins changed here back over the ones just read from the account.
+    pub fn reapply_pending_pins(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread
+             SET pinned = (SELECT p.pinned FROM pending_pin p WHERE p.threadId = thread.id)
+             WHERE id IN (SELECT threadId FROM pending_pin)",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn groups_never_fetched(&self) -> Result<Vec<ThreadRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, recipientId, groupId, groupMasterKey, title, lastMessageAt, snippet, unread,

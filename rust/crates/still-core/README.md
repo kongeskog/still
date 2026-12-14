@@ -28,11 +28,11 @@ events) are injected through traits in [`src/platform.rs`](src/platform.rs).
 - **Session lock:** All ratchet / PQXDH / Sender Key encrypt and decrypt calls hold
   `StillStore::session_lock()` so concurrent sends and receives never corrupt session
   state.
-- **Read-only Storage Service:** Still reads Signal's Storage Service to import contacts,
-  groups, pins, mutes, and archive flags, and **never** writes back to it, preventing
-  accidental corruption of the account's cloud manifest.
-  It is read when another device announces a change (`FetchLatest`), and every 6 hours
-  otherwise.
+- **Storage Service:** Still reads Signal's Storage Service to import contacts, groups, pins,
+  mutes, and archive flags: when another device announces a change (`FetchLatest`), and every
+  6 hours otherwise. It writes **only pins** changed on this device. All other bytes of the
+  account record and the manifest are copied as they are, and a write that fails a check is not
+  sent, preventing accidental corruption of the account's cloud manifest.
 - **Unauthenticated WebSocket hygiene:** A dedicated watcher evicts `unauth_ws` when it
   closes or on network change so Sealed Sender and prekey lookups reconnect cleanly.
 - **Privacy-safe logging:** Log messages emit status codes, error categories, and numeric
