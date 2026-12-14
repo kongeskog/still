@@ -228,12 +228,13 @@ impl Directory {
     /// Fetches state for every Groups v2 thread with `groupRevision < 0`.
     pub async fn refresh_groups(&self, auth_ws: &ChatConnection) -> Result<usize> {
         requeue_groups_once(&self.store)?;
-        let (self_aci, self_pni, groups) = self.store.with_conn(|conn| {
+        let (self_aci, self_pni, auth_salt, groups) = self.store.with_conn(|conn| {
             let acct = AccountDao::new(conn);
             let aci = acct.aci()?;
             let pni = acct.pni()?;
+            let salt = acct.get_bytes(keys::AUTH_CREDENTIAL_SALT)?;
             let groups = ChatDao::new(conn).groups_never_fetched()?;
-            Ok((aci, pni, groups))
+            Ok((aci, pni, salt, groups))
         })?;
         if groups.is_empty() {
             return Ok(0);
@@ -241,15 +242,28 @@ impl Directory {
         let Some(aci) = parse_aci(self_aci.as_deref(), None) else {
             return Ok(0);
         };
-        let Some(pni) = parse_pni(self_pni.as_deref(), None) else {
-            log::warn!("Cannot fetch Groups v2 without PNI credential");
+        let pni = parse_pni(self_pni.as_deref(), None);
+        if pni.is_none() && auth_salt.as_deref().is_none_or(|s| s.is_empty()) {
+            log::warn!("Cannot fetch Groups v2 without PNI or auth credential salt");
             return Ok(0);
-        };
+        }
 
         let mut fetched = 0usize;
         for thread in groups {
-            match self.fetch_group(auth_ws, &thread, aci, pni).await {
+            match self
+                .fetch_group(
+                    auth_ws,
+                    &thread,
+                    aci,
+                    pni,
+                    auth_salt.as_deref().map(Vec::as_slice),
+                )
+                .await
+            {
                 Ok(()) => fetched += 1,
+                Err(CoreError::Signal(SignalError::HttpStatus { endpoint, status })) => {
+                    log::warn!("group fetch failed: {endpoint} returned HTTP {status}");
+                }
                 Err(e) => log::warn!("group fetch failed: {}", error_category(&e)),
             }
         }
@@ -262,7 +276,8 @@ impl Directory {
         auth_ws: &ChatConnection,
         thread: &ThreadRow,
         self_aci: Aci,
-        self_pni: Pni,
+        self_pni: Option<Pni>,
+        auth_salt: Option<&[u8]>,
     ) -> Result<()> {
         let Some(master_key) = thread
             .group_master_key
@@ -273,7 +288,7 @@ impl Directory {
         };
         let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key));
         let auth = self
-            .group_authorization(auth_ws, self_aci, self_pni, &params)
+            .group_authorization(auth_ws, self_aci, self_pni, auth_salt, &params)
             .await?;
 
         let state = match fetch_group_state(&self.transport, master_key, &auth).await {
@@ -386,7 +401,7 @@ impl Directory {
         name: &str,
         contact_ids: &[i64],
     ) -> Result<i64> {
-        let (self_aci, self_pni, own_pk) = self.self_group_creds()?;
+        let (self_aci, self_pni, auth_salt, own_pk) = self.self_group_creds()?;
         let own_cred = fetch_profile_credential(auth_ws, self_aci, own_pk).await?;
         let creator = GroupCandidate {
             aci: self_aci,
@@ -404,7 +419,13 @@ impl Directory {
         let params = GroupSecretParams::generate(randomness);
         let group = build_new_group(&params, name, &creator, &members, 0)?;
         let auth = self
-            .group_authorization(auth_ws, self_aci, self_pni, &params)
+            .group_authorization(
+                auth_ws,
+                self_aci,
+                self_pni,
+                auth_salt.as_deref().map(Vec::as_slice),
+                &params,
+            )
             .await?;
         put_new_group(&self.transport, &auth, &group).await?;
 
@@ -437,7 +458,15 @@ impl Directory {
             .store
             .with_conn(|c| ChatDao::new(c).thread(thread_id))?
         {
-            let _ = self.fetch_group(auth_ws, &thread, self_aci, self_pni).await;
+            let _ = self
+                .fetch_group(
+                    auth_ws,
+                    &thread,
+                    self_aci,
+                    self_pni,
+                    auth_salt.as_deref().map(Vec::as_slice),
+                )
+                .await;
         }
         log::info!("Created group v2");
         Ok(thread_id)
@@ -531,12 +560,20 @@ impl Directory {
     where
         F: FnOnce(&GroupSecretParams, u32, Aci) -> still_signal::Result<gp::group_change::Actions>,
     {
-        let (self_aci, self_pni, _) = self.self_group_creds()?;
+        let (self_aci, self_pni, auth_salt, _) = self.self_group_creds()?;
         if let Some(t) = self
             .store
             .with_conn(|c| ChatDao::new(c).thread(thread_id))?
         {
-            let _ = self.fetch_group(auth_ws, &t, self_aci, self_pni).await;
+            let _ = self
+                .fetch_group(
+                    auth_ws,
+                    &t,
+                    self_aci,
+                    self_pni,
+                    auth_salt.as_deref().map(Vec::as_slice),
+                )
+                .await;
         }
         let (thread, former_members) = self.store.with_conn(|conn| {
             let dao = ChatDao::new(conn);
@@ -552,11 +589,25 @@ impl Directory {
         let next_version = (thread.group_revision.max(0) as u32).saturating_add(1);
         let actions = build(&params, next_version, self_aci)?;
         let auth = self
-            .group_authorization(auth_ws, self_aci, self_pni, &params)
+            .group_authorization(
+                auth_ws,
+                self_aci,
+                self_pni,
+                auth_salt.as_deref().map(Vec::as_slice),
+                &params,
+            )
             .await?;
         let signed = patch_group(&self.transport, &auth, &actions).await?;
         // After leaving, the server returns 403 on fetch; ignore failure.
-        let _ = self.fetch_group(auth_ws, &thread, self_aci, self_pni).await;
+        let _ = self
+            .fetch_group(
+                auth_ws,
+                &thread,
+                self_aci,
+                self_pni,
+                auth_salt.as_deref().map(Vec::as_slice),
+            )
+            .await;
         log::info!("Patched group v2 to revision {next_version}");
         Ok((signed.encode_to_vec(), former_members))
     }
@@ -582,27 +633,43 @@ impl Directory {
         Some(GroupCandidate { aci, credential })
     }
 
-    fn self_group_creds(&self) -> Result<(Aci, Pni, [u8; 32])> {
-        let (aci_s, pni_s, pk_b) = self.store.with_conn(|conn| {
+    #[allow(clippy::type_complexity)]
+    fn self_group_creds(
+        &self,
+    ) -> Result<(
+        Aci,
+        Option<Pni>,
+        Option<zeroize::Zeroizing<Vec<u8>>>,
+        [u8; 32],
+    )> {
+        let (aci_s, pni_s, salt_b, pk_b) = self.store.with_conn(|conn| {
             let acct = AccountDao::new(conn);
-            Ok((acct.aci()?, acct.pni()?, acct.get_bytes(keys::PROFILE_KEY)?))
+            Ok((
+                acct.aci()?,
+                acct.pni()?,
+                acct.get_bytes(keys::AUTH_CREDENTIAL_SALT)?,
+                acct.get_bytes(keys::PROFILE_KEY)?,
+            ))
         })?;
         let aci =
             parse_aci(aci_s.as_deref(), None).ok_or(SignalError::Config("account missing ACI"))?;
-        let pni =
-            parse_pni(pni_s.as_deref(), None).ok_or(SignalError::Config("account missing PNI"))?;
+        let pni = parse_pni(pni_s.as_deref(), None);
+        if pni.is_none() && salt_b.as_deref().is_none_or(|s| s.is_empty()) {
+            return Err(SignalError::Config("account missing PNI and auth credential salt").into());
+        }
         let pk: [u8; 32] = pk_b
             .as_deref()
             .and_then(|b| b.as_slice().try_into().ok())
             .ok_or(SignalError::Config("account missing profile key"))?;
-        Ok((aci, pni, pk))
+        Ok((aci, pni, salt_b, pk))
     }
 
     async fn group_authorization(
         &self,
         auth_ws: &ChatConnection,
         self_aci: Aci,
-        self_pni: Pni,
+        self_pni: Option<Pni>,
+        auth_salt: Option<&[u8]>,
         params: &GroupSecretParams,
     ) -> Result<zeroize::Zeroizing<String>> {
         let today = today_redemption_seconds();
@@ -623,7 +690,7 @@ impl Directory {
             }
         };
         Ok(build_groups_v2_auth_header(
-            self_aci, self_pni, today, params, &cred,
+            self_aci, self_pni, auth_salt, today, params, &cred,
         )?)
     }
 }

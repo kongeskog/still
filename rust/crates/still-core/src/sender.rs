@@ -12,9 +12,10 @@ use libsignal_core::{Aci, DeviceId, ServiceId};
 use libsignal_net::chat::ChatConnection;
 use libsignal_net_chat::api::messages::{MismatchedDeviceError, SingleOutboundUnsealedMessage};
 use libsignal_protocol::{
-    CiphertextMessageType, DecryptionErrorMessage, IdentityKey, PlaintextContent, ProtocolAddress,
-    SenderCertificate, SessionStore as _, SignalProtocolError, Timestamp, message_encrypt,
-    process_prekey_bundle, sealed_sender_encrypt,
+    CiphertextMessageType, ContentHint, DecryptionErrorMessage, Direction, IdentityKey,
+    IdentityKeyStore as _, PlaintextContent, ProtocolAddress, SenderCertificate, SessionStore as _,
+    SignalProtocolError, Timestamp, UnidentifiedSenderMessageContent, message_encrypt,
+    process_prekey_bundle, sealed_sender_encrypt, sealed_sender_encrypt_from_usmc,
 };
 use prost::Message as _;
 use still_signal::SignalError;
@@ -25,8 +26,9 @@ use still_signal::messages::{
     send_sync_message, send_unsealed_message,
 };
 use still_signal::proto::signalservice::{
-    CallMessage, Content, DataMessage, EditMessage, GroupContextV2, ReceiptMessage, SyncMessage,
-    TypingMessage, content, data_message, receipt_message, sync_message, typing_message,
+    CallMessage, Content, DataMessage, EditMessage, GroupContextV2, NullMessage, ReceiptMessage,
+    SyncMessage, TypingMessage, content, data_message, receipt_message, sync_message,
+    typing_message,
 };
 use still_store::account::{AccountDao, keys};
 use still_store::chats::{
@@ -900,10 +902,15 @@ impl SendQueue {
             == SendAttempt::Sent
     }
 
-    /// Archives a broken session and sends a `PlaintextContent(DecryptionErrorMessage)` retry receipt
-    /// asking the sender to resend an undecryptable envelope (works for both Sealed Sender and
-    /// unsealed envelopes).
-    pub async fn request_resend(&self, auth_ws: &ChatConnection, info: &UndecryptableEnvelope) {
+    /// Archives a broken 1:1 session (preserving it for `SenderKey` group failures) and sends a
+    /// `PlaintextContent(DecryptionErrorMessage)` retry receipt through multi-device session
+    /// reconciliation so the sender resends the message (and distributes their Sender Key for groups).
+    pub async fn request_resend(
+        &self,
+        auth_ws: &ChatConnection,
+        unauth_ws: Option<&ChatConnection>,
+        info: &UndecryptableEnvelope,
+    ) {
         let ServiceId::Aci(sender_aci) = info.sender_service_id else {
             return;
         };
@@ -929,20 +936,31 @@ impl SendQueue {
             return;
         }
 
-        let addr = ProtocolAddress::new(sender_str.clone(), sender_device);
-        let proto_store = self.store.protocol_store(AccountKind::Aci);
-        let reg_id = {
-            let Ok(_guard) = self.store.session_lock() else {
-                return;
+        // Only archive the 1:1 Double Ratchet session when a 1:1 Whisper/PreKey envelope failed.
+        // SenderKey group decryption failures mean we are missing the member's Sender Key, not
+        // that our 1:1 session with them is broken.
+        archive_session_for_undecryptable(
+            &self.store,
+            &sender_str,
+            sender_device,
+            info.ciphertext_type,
+        );
+
+        // Retry receipts are not sent to our own account (matches Signal-Android SendRetryReceiptJob);
+        // send a NullMessage sync instead so our other device re-establishes a clean 1:1 session.
+        if sender_aci == self.self_aci {
+            let null_content = Content {
+                content: Some(content::Content::NullMessage(NullMessage {
+                    padding: Some(vec![0u8; 16]),
+                })),
+                ..Default::default()
             };
-            let _ = proto_store.archive_session(&addr);
-            proto_store
-                .load_session_record(&addr)
-                .ok()
-                .flatten()
-                .and_then(|s| s.remote_registration_id().ok())
-                .unwrap_or(0)
-        };
+            let res = self
+                .send_sync_content(auth_ws, now_millis() as u64, &null_content, false)
+                .await;
+            log::info!("Sent self session reset after undecryptable sync envelope: {res:?}");
+            return;
+        }
 
         let Ok(dem) = DecryptionErrorMessage::for_original(
             &info.ciphertext,
@@ -953,20 +971,24 @@ impl SendQueue {
             return;
         };
         let pt = PlaintextContent::from(dem);
-        let msg = SingleOutboundUnsealedMessage {
-            device_id: sender_device,
-            registration_id: reg_id,
-            contents: libsignal_protocol::CiphertextMessage::PlaintextContent(pt),
-        };
-        let _ = send_unsealed_message(
-            auth_ws,
-            ServiceId::Aci(sender_aci),
-            now_millis() as u64,
-            &[msg],
-            false,
-            false,
-        )
-        .await;
+        let res = self
+            .send_payload_to_recipient(
+                auth_ws,
+                unauth_ws,
+                sender_aci,
+                now_millis() as u64,
+                &RecipientPayload::Plaintext {
+                    content: &pt,
+                    group_id: info.group_id.as_deref(),
+                },
+                false,
+                false,
+            )
+            .await;
+        log::info!(
+            "Requested resend (sender_key={}): {res:?}",
+            info.ciphertext_type == CiphertextMessageType::SenderKey
+        );
     }
 
     /// Answers an incoming `DecryptionErrorMessage` by archiving any mismatched ratchet session
@@ -1084,9 +1106,32 @@ impl SendQueue {
         online_only: bool,
         urgent: bool,
     ) -> SendAttempt {
+        let padded = add_padding(&content.encode_to_vec());
+        self.send_payload_to_recipient(
+            auth_ws,
+            unauth_ws,
+            target_aci,
+            timestamp_ms,
+            &RecipientPayload::Encrypted { padded: &padded },
+            online_only,
+            urgent,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_payload_to_recipient(
+        &self,
+        auth_ws: &ChatConnection,
+        unauth_ws: Option<&ChatConnection>,
+        target_aci: Aci,
+        timestamp_ms: u64,
+        payload: &RecipientPayload<'_>,
+        online_only: bool,
+        urgent: bool,
+    ) -> SendAttempt {
         let target_str = target_aci.service_id_string();
         let target_sid = ServiceId::Aci(target_aci);
-        let padded = add_padding(&content.encode_to_vec());
 
         // Sealed Sender materials (access key from recipient's profile key + cached sender cert).
         let mut try_sealed = match unauth_ws {
@@ -1144,7 +1189,20 @@ impl SendQueue {
 
             let outcome =
                 if let (Some(uconn), Some((access_key, cert))) = (unauth_ws, try_sealed.as_ref()) {
-                    match self.encrypt_sealed_for_devices(&target_str, &devices, cert, &padded) {
+                    let sealed_batch = match payload {
+                        RecipientPayload::Encrypted { padded } => {
+                            self.encrypt_sealed_for_devices(&target_str, &devices, cert, padded)
+                        }
+                        RecipientPayload::Plaintext { content, group_id } => self
+                            .encrypt_sealed_plaintext_for_devices(
+                                &target_str,
+                                &devices,
+                                cert,
+                                content,
+                                *group_id,
+                            ),
+                    };
+                    match sealed_batch {
                         Ok(batch) => {
                             send_sealed_message(
                                 uconn,
@@ -1168,7 +1226,14 @@ impl SendQueue {
                         }
                     }
                 } else {
-                    match self.encrypt_unsealed_for_devices(&target_str, &devices, &padded) {
+                    let unsealed_batch = match payload {
+                        RecipientPayload::Encrypted { padded } => {
+                            self.encrypt_unsealed_for_devices(&target_str, &devices, padded)
+                        }
+                        RecipientPayload::Plaintext { content, .. } => self
+                            .encrypt_unsealed_plaintext_for_devices(&target_str, &devices, content),
+                    };
+                    match unsealed_batch {
                         Ok(batch) => {
                             send_unsealed_message(
                                 auth_ws,
@@ -1737,6 +1802,121 @@ impl SendQueue {
         Ok(out)
     }
 
+    fn encrypt_sealed_plaintext_for_devices(
+        &self,
+        target_str: &str,
+        devices: &[DeviceId],
+        cert: &SenderCertificate,
+        pt: &PlaintextContent,
+        group_id: Option<&[u8]>,
+    ) -> std::result::Result<
+        Vec<libsignal_net_chat::api::messages::SingleOutboundSealedSenderMessage<'static>>,
+        SessionSetupError,
+    > {
+        let usmc = UnidentifiedSenderMessageContent::new(
+            CiphertextMessageType::Plaintext,
+            cert.clone(),
+            pt.serialized().to_vec(),
+            ContentHint::Implicit,
+            group_id.map(ToOwned::to_owned),
+        )
+        .map_err(|_| SessionSetupError::Fatal)?;
+
+        let _session_guard = self
+            .store
+            .session_lock()
+            .map_err(|_| SessionSetupError::Fatal)?;
+        let sess_store = self.store.protocol_store(AccountKind::Aci);
+        let id_store = self.store.protocol_store(AccountKind::Aci);
+        let mut rng = rand::rng();
+        let mut out = Vec::with_capacity(devices.len());
+
+        for &dev_id in devices {
+            let dest = ProtocolAddress::new(target_str.to_owned(), dev_id);
+            let Some(session_rec) = futures::executor::block_on(sess_store.load_session(&dest))
+                .ok()
+                .flatten()
+            else {
+                let _ = sess_store.delete_session(&dest);
+                return Err(SessionSetupError::SessionMissing);
+            };
+            let reg_id = session_rec.remote_registration_id().map_err(|_| {
+                let _ = sess_store.delete_session(&dest);
+                SessionSetupError::SessionMissing
+            })?;
+            if let Some(key) = session_rec
+                .remote_identity_key_bytes()
+                .ok()
+                .flatten()
+                .and_then(|b| IdentityKey::decode(&b).ok())
+                && !futures::executor::block_on(id_store.is_trusted_identity(
+                    &dest,
+                    &key,
+                    Direction::Sending,
+                ))
+                .unwrap_or(false)
+            {
+                return Err(SessionSetupError::UntrustedIdentity(key));
+            }
+            let ct = futures::executor::block_on(sealed_sender_encrypt_from_usmc(
+                &dest, &usmc, &id_store, &mut rng,
+            ))
+            .map_err(|e| match e {
+                SignalProtocolError::SessionNotFound(_) => {
+                    let _ = sess_store.delete_session(&dest);
+                    SessionSetupError::SessionMissing
+                }
+                ref other => {
+                    log::warn!(
+                        "Sealed plaintext encrypt error: {}",
+                        protocol_err_kind(other)
+                    );
+                    SessionSetupError::Fatal
+                }
+            })?;
+            out.push(sealed_outbound(dev_id, reg_id, ct));
+        }
+        Ok(out)
+    }
+
+    fn encrypt_unsealed_plaintext_for_devices(
+        &self,
+        target_str: &str,
+        devices: &[DeviceId],
+        pt: &PlaintextContent,
+    ) -> std::result::Result<
+        Vec<SingleOutboundUnsealedMessage<libsignal_protocol::CiphertextMessage>>,
+        SessionSetupError,
+    > {
+        let _session_guard = self
+            .store
+            .session_lock()
+            .map_err(|_| SessionSetupError::Fatal)?;
+        let sess_store = self.store.protocol_store(AccountKind::Aci);
+        let mut out = Vec::with_capacity(devices.len());
+
+        for &dev_id in devices {
+            let dest = ProtocolAddress::new(target_str.to_owned(), dev_id);
+            let Some(session_rec) = futures::executor::block_on(sess_store.load_session(&dest))
+                .ok()
+                .flatten()
+            else {
+                let _ = sess_store.delete_session(&dest);
+                return Err(SessionSetupError::SessionMissing);
+            };
+            let reg_id = session_rec.remote_registration_id().map_err(|_| {
+                let _ = sess_store.delete_session(&dest);
+                SessionSetupError::SessionMissing
+            })?;
+            out.push(SingleOutboundUnsealedMessage {
+                device_id: dev_id,
+                registration_id: reg_id,
+                contents: libsignal_protocol::CiphertextMessage::PlaintextContent(pt.clone()),
+            });
+        }
+        Ok(out)
+    }
+
     fn record_send_log(
         &self,
         recipient_aci: &str,
@@ -1767,6 +1947,37 @@ impl SendQueue {
         self.asked_wait_secs.store(secs, Ordering::Relaxed);
         log::warn!("Rate limited by Signal; holding sends for {secs}s");
     }
+}
+
+/// Archives the 1:1 Double Ratchet session when a 1:1 envelope (`Whisper`/`PreKey`) fails to
+/// decrypt, while leaving the 1:1 session intact for `SenderKey` group decryption failures.
+pub(crate) fn archive_session_for_undecryptable(
+    store: &StillStore,
+    sender_aci: &str,
+    sender_device: DeviceId,
+    ciphertext_type: CiphertextMessageType,
+) {
+    if matches!(
+        ciphertext_type,
+        CiphertextMessageType::SenderKey | CiphertextMessageType::Plaintext
+    ) {
+        return;
+    }
+    let addr = ProtocolAddress::new(sender_aci.to_owned(), sender_device);
+    let proto_store = store.protocol_store(AccountKind::Aci);
+    if let Ok(_guard) = store.session_lock() {
+        let _ = proto_store.archive_session(&addr);
+    }
+}
+
+enum RecipientPayload<'a> {
+    Encrypted {
+        padded: &'a [u8],
+    },
+    Plaintext {
+        content: &'a PlaintextContent,
+        group_id: Option<&'a [u8]>,
+    },
 }
 
 enum SessionSetupError {

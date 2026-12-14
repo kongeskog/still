@@ -1822,4 +1822,264 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[tokio::test]
+    async fn sender_key_undecryptable_preserves_1to1_session_and_sealed_retry_roundtrips() {
+        let bob_db = TempDb::new("sender-key-retry-bob");
+        let alice_db = TempDb::new("sender-key-retry-alice");
+        let bob_store = bob_db.open(0x99);
+        let alice_store = alice_db.open(0x98);
+        let mut rng = rand::rng();
+
+        let bob_aci = Aci::from_uuid_bytes([0xA1; 16]);
+        let bob_pni = Pni::from_uuid_bytes([0xB1; 16]);
+        let alice_aci = Aci::from_uuid_bytes([0xA2; 16]);
+        let alice_pni = Pni::from_uuid_bytes([0xB2; 16]);
+        let bob_id = IdentityKeyPair::generate(&mut rng);
+        let bob_pni_id = IdentityKeyPair::generate(&mut rng);
+        let alice_id = IdentityKeyPair::generate(&mut rng);
+        let alice_pni_id = IdentityKeyPair::generate(&mut rng);
+        let alice_dev = DeviceId::new(2).unwrap();
+        let bob_dev = DeviceId::new(1).unwrap();
+
+        let alice_prep = prepare_secondary_link(
+            &make_provision_message(
+                alice_aci,
+                alice_pni,
+                "+15550000101",
+                &alice_id,
+                &alice_pni_id,
+            ),
+            "Alice",
+        )
+        .unwrap();
+        commit_secondary_link(&alice_store, &alice_prep, 2).unwrap();
+
+        let bob_prep = prepare_secondary_link(
+            &make_provision_message(bob_aci, bob_pni, "+15550000102", &bob_id, &bob_pni_id),
+            "Bob",
+        )
+        .unwrap();
+        commit_secondary_link(&bob_store, &bob_prep, 1).unwrap();
+
+        let alice_bundle = PreKeyBundle::new(
+            alice_prep.aci_registration_id,
+            alice_dev,
+            None,
+            alice_prep.aci_signed.id().unwrap(),
+            alice_prep.aci_signed.public_key().unwrap(),
+            alice_prep.aci_signed.signature().unwrap().to_vec(),
+            alice_prep.aci_kyber.id().unwrap(),
+            alice_prep.aci_kyber.public_key().unwrap(),
+            alice_prep.aci_kyber.signature().unwrap().to_vec(),
+            *alice_prep.aci_identity.identity_key(),
+        )
+        .unwrap();
+
+        let bob_addr = ProtocolAddress::new(bob_aci.service_id_string(), bob_dev);
+        let alice_addr = ProtocolAddress::new(alice_aci.service_id_string(), alice_dev);
+        let mut bob_proto = bob_store.protocol_store(AccountKind::Aci);
+        let mut bob_id_store = bob_store.protocol_store(AccountKind::Aci);
+        process_prekey_bundle(
+            &alice_addr,
+            &bob_addr,
+            &mut bob_proto,
+            &mut bob_id_store,
+            &alice_bundle,
+            SystemTime::now(),
+            &mut rng,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bob_proto
+                .all_device_sessions(&alice_aci.service_id_string())
+                .unwrap(),
+            vec![alice_dev]
+        );
+
+        // SenderKey decryption failure must NOT archive the healthy 1:1 session with Alice.
+        crate::sender::archive_session_for_undecryptable(
+            &bob_store,
+            &alice_aci.service_id_string(),
+            alice_dev,
+            CiphertextMessageType::SenderKey,
+        );
+        assert_eq!(
+            bob_proto
+                .all_device_sessions(&alice_aci.service_id_string())
+                .unwrap(),
+            vec![alice_dev]
+        );
+
+        // Alice encrypts a group message with a Sender Key Bob does not have; Bob builds a Sealed
+        // Sender PlaintextContent(DecryptionErrorMessage) retry receipt and Alice decrypts it.
+        let mut alice_proto = alice_store.protocol_store(AccountKind::Aci);
+        let dist_id = uuid::Uuid::from_bytes([0xCD; 16]);
+        let _skdm = create_sender_key_distribution_message(
+            &alice_addr,
+            dist_id,
+            &mut alice_proto,
+            &mut rng,
+        )
+        .await
+        .unwrap();
+        let sk_msg = group_encrypt(
+            &mut alice_proto,
+            &alice_addr,
+            dist_id,
+            &add_padding(b"group hello"),
+            &mut rng,
+        )
+        .await
+        .unwrap();
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let orig_ts = now_ms.saturating_sub(500);
+        let dem = libsignal_protocol::DecryptionErrorMessage::for_original(
+            sk_msg.serialized(),
+            CiphertextMessageType::SenderKey,
+            Timestamp::from_epoch_millis(orig_ts),
+            u32::from(alice_dev),
+        )
+        .unwrap();
+        assert!(dem.ratchet_key().is_none());
+        let pt = libsignal_protocol::PlaintextContent::from(dem);
+
+        let trust_root = KeyPair::generate(&mut rng);
+        let server_key = KeyPair::generate(&mut rng);
+        let server_cert =
+            ServerCertificate::new(1, server_key.public_key, &trust_root.private_key, &mut rng)
+                .unwrap();
+        let bob_cert = SenderCertificate::new(
+            bob_aci.service_id_string(),
+            None,
+            *bob_id.public_key(),
+            bob_dev,
+            Timestamp::from_epoch_millis(now_ms + 3_600_000),
+            server_cert,
+            &server_key.private_key,
+            &mut rng,
+        )
+        .unwrap();
+        let group_id = vec![0x42u8; 32];
+        let usmc = UnidentifiedSenderMessageContent::new(
+            CiphertextMessageType::Plaintext,
+            bob_cert,
+            pt.serialized().to_vec(),
+            ContentHint::Implicit,
+            Some(group_id),
+        )
+        .unwrap();
+        let sealed = sealed_sender_encrypt_from_usmc(&alice_addr, &usmc, &bob_id_store, &mut rng)
+            .await
+            .unwrap();
+
+        let env = Envelope {
+            r#type: Some(envelope::Type::UnidentifiedSender as i32),
+            server_timestamp: Some(now_ms),
+            content: Some(sealed),
+            ..Default::default()
+        };
+        let dec = still_signal::cipher::decrypt_envelope(
+            &env,
+            now_ms,
+            libsignal_core::ServiceId::Aci(alice_aci),
+            None,
+            alice_dev,
+            &[trust_root.public_key],
+            &mut alice_proto,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(dec.ciphertext_type, CiphertextMessageType::Plaintext);
+        let Some(content::Content::DecryptionErrorMessage(dem_bytes)) = dec.content.content else {
+            panic!("expected DecryptionErrorMessage content");
+        };
+        let decoded_dem =
+            libsignal_protocol::DecryptionErrorMessage::try_from(dem_bytes.as_slice()).unwrap();
+        assert_eq!(decoded_dem.timestamp().epoch_millis(), orig_ts);
+        assert_eq!(decoded_dem.device_id(), u32::from(alice_dev));
+        assert!(decoded_dem.ratchet_key().is_none());
+
+        // Whisper decryption failure DOES archive the 1:1 session.
+        crate::sender::archive_session_for_undecryptable(
+            &bob_store,
+            &alice_aci.service_id_string(),
+            alice_dev,
+            CiphertextMessageType::Whisper,
+        );
+        assert!(
+            bob_proto
+                .all_device_sessions(&alice_aci.service_id_string())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn has_pending_send_for_unfetched_group_tracks_group_revision() {
+        let db_file = TempDb::new("unfetched-group-send");
+        let store = db_file.open(0x9A);
+        let tid = store
+            .with_conn(|conn| {
+                let dao = ChatDao::new(conn);
+                let tid = dao.insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: None,
+                    group_id: Some("group-pending".into()),
+                    group_master_key: Some(vec![0x51; 32]),
+                    title: Some("Team".into()),
+                    last_message_at: 1000,
+                    snippet: Some("hi".into()),
+                    unread: 0,
+                    expire_timer: 0,
+                    group_revision: -1,
+                    can_edit: false,
+                    muted: false,
+                    pinned: false,
+                    blocked: false,
+                    archived: false,
+                })?;
+                dao.insert_message(&still_store::chats::MessageRow {
+                    id: 0,
+                    thread_id: tid,
+                    sender_id: None,
+                    sent_at: 1000,
+                    received_at: 1000,
+                    body: Some("hi".into()),
+                    attachment_count: 0,
+                    status: still_store::chats::MESSAGE_STATUS_SENDING,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: 0,
+                    revision_at: None,
+                })?;
+                Ok(tid)
+            })
+            .unwrap();
+
+        assert!(
+            store
+                .with_conn(|c| ChatDao::new(c).has_pending_send_for_unfetched_group())
+                .unwrap()
+        );
+        store
+            .with_conn(|c| ChatDao::new(c).set_group(tid, Some("Team"), 3, 0, true))
+            .unwrap();
+        assert!(
+            !store
+                .with_conn(|c| ChatDao::new(c).has_pending_send_for_unfetched_group())
+                .unwrap()
+        );
+    }
 }

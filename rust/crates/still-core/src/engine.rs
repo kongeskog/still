@@ -493,6 +493,7 @@ impl StillEngine {
 
         // 2. Outgoing SendQueue worker
         {
+            let store = self.store.clone();
             let sess = Arc::clone(&session);
             let transport = Arc::clone(&self.transport);
             let events = Arc::clone(&self.events);
@@ -504,6 +505,14 @@ impl StillEngine {
                     }
                     let mut next_wait: Option<Duration> = None;
                     if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                        let needs_group_fetch = store
+                            .with_conn(|c| ChatDao::new(c).has_pending_send_for_unfetched_group())
+                            .unwrap_or(false);
+                        if needs_group_fetch
+                            && sess.directory.refresh_groups(&auth_ws).await.unwrap_or(0) > 0
+                        {
+                            events.on_data_changed();
+                        }
                         let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
                         match sess.send_queue.drain(&auth_ws, unauth.as_deref()).await {
                             Ok(wait) => {
@@ -617,6 +626,7 @@ impl StillEngine {
                 .await;
                 if let Some(auth_ws) = sess.receive_loop.active_connection().await {
                     sess.directory.refresh(&auth_ws).await;
+                    sess.send_notify.notify_one();
                     events.on_data_changed();
                 }
             });
@@ -1767,6 +1777,7 @@ impl EventSink for EngineBridgeSink {
                         .request_contacts_if_due(&sess.send_queue, &auth_ws)
                         .await;
                     sess.directory.refresh(&auth_ws).await;
+                    sess.send_notify.notify_one();
                     events.on_data_changed();
                 }
             }
@@ -1845,6 +1856,7 @@ impl EventSink for EngineBridgeSink {
             self.runtime_handle.spawn(async move {
                 if let Some(auth_ws) = sess.receive_loop.active_connection().await {
                     sess.directory.refresh(&auth_ws).await;
+                    sess.send_notify.notify_one();
                     events.on_data_changed();
                 }
             });
@@ -1867,9 +1879,13 @@ impl EventSink for EngineBridgeSink {
         let Some(sess) = self.session() else {
             return;
         };
+        let transport = Arc::clone(&self.transport);
         self.runtime_handle.spawn(async move {
             if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                sess.send_queue.request_resend(&auth_ws, &info).await;
+                let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
+                sess.send_queue
+                    .request_resend(&auth_ws, unauth.as_deref(), &info)
+                    .await;
             }
         });
     }
@@ -1944,9 +1960,20 @@ impl EventSink for EngineBridgeSink {
             return;
         };
         sess.expiry_notify.notify_one();
+        let store = self.store.clone();
         let events = Arc::clone(&self.events);
         self.runtime_handle.spawn(async move {
             if sess.attachments.fetch_new().await.unwrap_or(0) > 0 {
+                events.on_data_changed();
+            }
+            let has_unfetched_groups = store
+                .with_conn(|c| Ok(!ChatDao::new(c).groups_never_fetched()?.is_empty()))
+                .unwrap_or(false);
+            if has_unfetched_groups
+                && let Some(auth_ws) = sess.receive_loop.active_connection().await
+            {
+                sess.directory.refresh(&auth_ws).await;
+                sess.send_notify.notify_one();
                 events.on_data_changed();
             }
         });

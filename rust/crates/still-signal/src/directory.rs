@@ -442,15 +442,21 @@ struct GroupCredentialEntry {
     credential: String,
 }
 
-/// Fetches daily ZK group auth credentials (`GET /v1/certificate/group/v2`) keyed by `redemption_time`.
+/// Builds the `GET /v1/certificate/auth/group` path for a 7-day redemption window starting at
+/// `today_redemption_secs` (matches Signal-Android `GroupsV2ApiHelper.getCredentials`).
+pub fn group_auth_credentials_path(today_redemption_secs: u64) -> String {
+    let end = today_redemption_secs + 6 * 86_400;
+    format!(
+        "/v1/certificate/auth/group?redemptionStartSeconds={today_redemption_secs}&redemptionEndSeconds={end}&v101=true"
+    )
+}
+
+/// Fetches daily ZK group auth credentials (`GET /v1/certificate/auth/group`) keyed by `redemption_time`.
 pub async fn fetch_group_auth_credentials(
     auth_ws: &ChatConnection,
     today_redemption_secs: u64,
 ) -> Result<HashMap<u64, AuthCredentialWithPniResponse>> {
-    let end = today_redemption_secs + 6 * 86_400;
-    let path = format!(
-        "/v1/certificate/group/v2?redemptionStartSeconds={today_redemption_secs}&redemptionEndSeconds={end}"
-    );
+    let path = group_auth_credentials_path(today_redemption_secs);
     let reply = SignalTransport::ws_request(
         auth_ws,
         Method::GET,
@@ -460,7 +466,7 @@ pub async fn fetch_group_auth_credentials(
         Duration::from_secs(20),
     )
     .await?
-    .ensure_success("/v1/certificate/group/v2")?;
+    .ensure_success("/v1/certificate/auth/group")?;
 
     let parsed: GroupCredentialsResponse = serde_json::from_slice(&reply.body)
         .map_err(|e| SignalError::Transport(format!("parse group credentials: {e}")))?;
@@ -479,7 +485,8 @@ pub async fn fetch_group_auth_credentials(
 /// Builds a `Basic` Authorization header for Signal's Groups v2 server using `zkgroup`.
 pub fn build_groups_v2_auth_header(
     aci: Aci,
-    pni: Pni,
+    pni: Option<Pni>,
+    auth_credential_salt: Option<&[u8]>,
     redemption_time_secs: u64,
     group_params: &GroupSecretParams,
     credential_response: &AuthCredentialWithPniResponse,
@@ -489,14 +496,23 @@ pub fn build_groups_v2_auth_header(
     let mut randomness = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rng, &mut randomness);
 
-    let credential = credential_response
-        .clone()
-        .receive(
-            &server_params,
-            aci,
-            pni,
-            zkgroup::Timestamp::from_epoch_seconds(redemption_time_secs),
-        )
+    let redemption_time = zkgroup::Timestamp::from_epoch_seconds(redemption_time_secs);
+    let credential =
+        match (pni, auth_credential_salt) {
+            (Some(pni), _) => {
+                credential_response
+                    .clone()
+                    .receive(&server_params, aci, pni, redemption_time)
+            }
+            (None, Some(salt)) if !salt.is_empty() => credential_response
+                .clone()
+                .receive_without_pni(&server_params, aci, salt, redemption_time),
+            _ => {
+                return Err(SignalError::Config(
+                    "missing PNI and auth credential salt for group auth",
+                ));
+            }
+        }
         .map_err(|_| SignalError::Crypto("failed to verify group auth credential"))?;
     let presentation = credential.present(&server_params, group_params, randomness);
 
@@ -568,17 +584,15 @@ fn encrypt_group_attribute(
 /// Still 0.2.0-0.2.3 wrote attributes without the padding prefix, so those are read as a fallback.
 /// The two cannot be confused: an unpadded attribute starts with a protobuf tag, which as a
 /// padding length always exceeds the blob.
-fn decrypt_group_attribute(
+fn decrypt_group_attribute_blob(
     params: &GroupSecretParams,
     ciphertext: &[u8],
-) -> Option<gp::group_attribute_blob::Content> {
+) -> Option<gp::GroupAttributeBlob> {
     let plaintext = params
         .decrypt_blob_with_padding(ciphertext)
         .or_else(|_| params.decrypt_blob(ciphertext))
         .ok()?;
-    gp::GroupAttributeBlob::decode(plaintext.as_slice())
-        .ok()?
-        .content
+    gp::GroupAttributeBlob::decode(plaintext.as_slice()).ok()
 }
 
 fn build_member_proto(
@@ -850,9 +864,14 @@ pub fn decrypt_group_proto(
     let title = if group.title.is_empty() {
         None
     } else {
-        match decrypt_group_attribute(&params, &group.title) {
-            Some(gp::group_attribute_blob::Content::Title(t)) if !t.trim().is_empty() => Some(t),
-            _ => {
+        match decrypt_group_attribute_blob(&params, &group.title) {
+            Some(blob) => match blob.content {
+                Some(gp::group_attribute_blob::Content::Title(t)) if !t.trim().is_empty() => {
+                    Some(t)
+                }
+                _ => None,
+            },
+            None => {
                 log::warn!("group title could not be decrypted");
                 None
             }
@@ -862,9 +881,12 @@ pub fn decrypt_group_proto(
     let expire_timer_secs = if group.disappearing_messages_timer.is_empty() {
         0
     } else {
-        match decrypt_group_attribute(&params, &group.disappearing_messages_timer) {
-            Some(gp::group_attribute_blob::Content::DisappearingMessagesDuration(d)) => d,
-            _ => {
+        match decrypt_group_attribute_blob(&params, &group.disappearing_messages_timer) {
+            Some(blob) => match blob.content {
+                Some(gp::group_attribute_blob::Content::DisappearingMessagesDuration(d)) => d,
+                _ => 0,
+            },
+            None => {
                 log::warn!("group timer could not be decrypted");
                 0
             }
@@ -915,7 +937,7 @@ pub fn group_id_b64_from_master_key(master_key: [u8; 32]) -> String {
     BASE64.encode(params.get_group_identifier())
 }
 
-/// Current UTC day rounded down to seconds (for `GET /v1/certificate/group/v2`).
+/// Current UTC day rounded down to seconds (for `GET /v1/certificate/auth/group`).
 pub fn today_redemption_seconds() -> u64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1122,5 +1144,32 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].name.as_deref(), Some("Alice"));
         assert_eq!(parsed[1].name.as_deref(), Some("Bob"));
+    }
+
+    #[test]
+    fn group_auth_endpoint_path_and_response_schema_match_signal_server() {
+        let start = 1_765_670_400u64;
+        let path = group_auth_credentials_path(start);
+        assert_eq!(
+            path,
+            format!(
+                "/v1/certificate/auth/group?redemptionStartSeconds={start}&redemptionEndSeconds={}&v101=true",
+                start + 6 * 86_400
+            )
+        );
+
+        let server_json = serde_json::json!({
+            "credentials": [
+                { "credential": "AQID", "redemptionTime": start }
+            ],
+            "callLinkAuthCredentials": [
+                { "credential": "BAUG", "redemptionTime": start }
+            ],
+            "pni": "11111111-2222-3333-4444-555555555555"
+        });
+        let parsed: GroupCredentialsResponse = serde_json::from_value(server_json).unwrap();
+        assert_eq!(parsed.credentials.len(), 1);
+        assert_eq!(parsed.credentials[0].redemption_time, start);
+        assert_eq!(parsed.credentials[0].credential, "AQID");
     }
 }

@@ -1037,6 +1037,19 @@ impl<'a> ChatDao<'a> {
         Ok(rows)
     }
 
+    pub fn has_pending_send_for_unfetched_group(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM message m
+                 JOIN thread t ON t.id = m.threadId
+                 WHERE m.senderId IS NULL AND m.status = 0
+                   AND t.groupMasterKey IS NOT NULL AND t.groupRevision < 0
+             )",
+            [],
+            |r| r.get::<_, i32>(0),
+        )? != 0)
+    }
+
     pub fn set_status(&self, id: i64, status: i32) -> Result<()> {
         self.conn.execute(
             "UPDATE message SET status = ?1 WHERE id = ?2",
