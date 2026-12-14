@@ -11,6 +11,7 @@ use still_core::calls::{CallHangupKind, OutgoingCallMessage};
 use still_core::engine::{
     AttachmentKind, DecodedCallSignaling, EngineEventSink, MessageNotification, StillEngine,
 };
+use still_core::labels::Labels;
 use still_core::platform::{LinkState, PlatformPower};
 use zeroize::Zeroizing;
 use zeroizing_alloc::ZeroAlloc;
@@ -124,6 +125,48 @@ pub struct FfiSettings {
     pub preview: i32,
     pub enter_sends: bool,
     pub large_text: bool,
+}
+
+/// Translations of [`Labels`]; templates contain one `{}`.
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiLabels {
+    pub unnamed_group: String,
+    pub note_to_self: String,
+    pub unknown_contact: String,
+    pub unknown: String,
+    pub you: String,
+    pub mention_you: String,
+    pub mention_someone: String,
+    pub photo: String,
+    pub voice_note: String,
+    pub file: String,
+    pub attachment: String,
+    pub sticker: String,
+    pub contact: String,
+    pub payment: String,
+    pub badge: String,
+    pub view_once: String,
+    pub view_once_unsupported: String,
+    pub poll: String,
+    pub poll_unsupported: String,
+    pub poll_question: String,
+    pub voice_call: String,
+    pub video_call: String,
+    pub group_updated: String,
+    pub group_call_started: String,
+    pub left_group: String,
+    pub timer_off: String,
+    pub timer_set: String,
+    pub weeks: String,
+    pub days: String,
+    pub hours: String,
+    pub minutes: String,
+    pub seconds: String,
+    pub history_waiting: String,
+    pub history_downloading: String,
+    pub history_reading: String,
+    pub history_progress: String,
 }
 
 #[data]
@@ -499,6 +542,48 @@ impl StillCore {
         .map_err(to_ffi_err)?;
         install_logger(log_cb);
         Ok(Self { inner: engine })
+    }
+
+    /// Sets the text the core writes into conversations; call again when the language changes.
+    pub fn set_labels(&self, labels: FfiLabels) {
+        self.inner.set_labels(Labels {
+            unnamed_group: labels.unnamed_group,
+            note_to_self: labels.note_to_self,
+            unknown_contact: labels.unknown_contact,
+            unknown: labels.unknown,
+            you: labels.you,
+            mention_you: labels.mention_you,
+            mention_someone: labels.mention_someone,
+            photo: labels.photo,
+            voice_note: labels.voice_note,
+            file: labels.file,
+            attachment: labels.attachment,
+            sticker: labels.sticker,
+            contact: labels.contact,
+            payment: labels.payment,
+            badge: labels.badge,
+            view_once: labels.view_once,
+            view_once_unsupported: labels.view_once_unsupported,
+            poll: labels.poll,
+            poll_unsupported: labels.poll_unsupported,
+            poll_question: labels.poll_question,
+            voice_call: labels.voice_call,
+            video_call: labels.video_call,
+            group_updated: labels.group_updated,
+            group_call_started: labels.group_call_started,
+            left_group: labels.left_group,
+            timer_off: labels.timer_off,
+            timer_set: labels.timer_set,
+            weeks: labels.weeks,
+            days: labels.days,
+            hours: labels.hours,
+            minutes: labels.minutes,
+            seconds: labels.seconds,
+            history_waiting: labels.history_waiting,
+            history_downloading: labels.history_downloading,
+            history_reading: labels.history_reading,
+            history_progress: labels.history_progress,
+        });
     }
 
     pub fn account_info(&self) -> Result<Option<FfiAccountInfo>, StillFfiError> {

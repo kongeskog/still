@@ -33,7 +33,7 @@ class ConnectionService : Service() {
     override fun onCreate() {
         super.onCreate()
         Notifier.createChannels(this)
-        startForeground(Notifier.CONNECTION_ID, Notifier.connection(this, "Connecting…"))
+        startForeground(Notifier.CONNECTION_ID, Notifier.connection(this, getString(R.string.connecting)))
         val client = SignalClient.get(this)
         registerNetworkWatcher(client)
         scope.launch {
@@ -70,10 +70,10 @@ class ConnectionService : Service() {
                 startForeground(Notifier.CONNECTION_ID, Notifier.ongoingCall(this, call))
             } catch (t: Throwable) {
                 Log.w("StillService", "Could not promote ongoing call notification: ${t.javaClass.simpleName}")
-                getSystemService(NotificationManager::class.java).notify(Notifier.CONNECTION_ID, Notifier.connection(this, conn))
+                getSystemService(NotificationManager::class.java).notify(Notifier.CONNECTION_ID, Notifier.connection(this, SignalClient.get(this).connectionText(conn)))
             }
         } else {
-            val notif = Notifier.connection(this, conn)
+            val notif = Notifier.connection(this, SignalClient.get(this).connectionText(conn))
             try {
                 startForeground(Notifier.CONNECTION_ID, notif)
             } catch (_: Throwable) {
@@ -204,7 +204,7 @@ internal object Notifier {
     fun message(context: Context, threadId: Long, title: String, sender: String, isGroup: Boolean, body: String, time: Long) {
         createChannels(context)
         val person = Person.Builder().setName(sender).build()
-        val style = Notification.MessagingStyle(Person.Builder().setName("You").build())
+        val style = Notification.MessagingStyle(Person.Builder().setName(context.getString(R.string.label_you)).build())
             .setGroupConversation(isGroup)
             .addMessage(body, time, person)
         if (isGroup) style.setConversationTitle(title)

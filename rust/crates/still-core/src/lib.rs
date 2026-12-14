@@ -9,6 +9,7 @@ pub mod directory;
 pub mod engine;
 pub mod history;
 pub mod history_export;
+pub mod labels;
 pub mod linking;
 pub mod platform;
 pub mod prekeys;
@@ -563,6 +564,7 @@ mod tests {
             bob_store.clone(),
             bob_aci.service_id_string(),
             sink.clone(),
+            Arc::default(),
         ));
         let transport = Arc::new(SignalTransport::production().unwrap());
         let receive_loop = ReceiveLoop::from_store(
@@ -1324,6 +1326,7 @@ mod tests {
             &self_aci.service_id_string(),
             eph_key,
             &archive,
+            &Default::default(),
             &mut |p| {
                 if let Some(s) = p {
                     progress_steps.push(s.to_owned());
@@ -1602,6 +1605,7 @@ mod tests {
             &self_aci.service_id_string(),
             eph_key,
             &archive,
+            &Default::default(),
             &mut |_| {},
         )
         .unwrap();
@@ -1613,6 +1617,7 @@ mod tests {
             &self_aci.service_id_string(),
             eph_key,
             &archive,
+            &Default::default(),
             &mut |_| {},
         )
         .unwrap();
@@ -2539,6 +2544,7 @@ mod tests {
             &self_aci_str,
             ephemeral_key,
             &raw_archive,
+            &Default::default(),
             &mut |_| {},
         )
         .expect("secondary import must succeed");

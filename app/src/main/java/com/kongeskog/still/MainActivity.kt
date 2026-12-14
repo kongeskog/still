@@ -514,7 +514,7 @@ class MainActivity : ComponentActivity() {
                     archived = archived, onArchived = { push(Nav.Archived) },
                     threads = threadItems,
                     // A connection problem matters most, then a running import, then a build that is getting old.
-                    status = shownConnection?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
+                    status = shownConnection?.let(client::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
                     onOpen = { push(Nav.Chat(it)) },
                     onNew = { push(Nav.Contacts) },
                     onSettings = { push(Nav.Settings(SettingsPage.Main)) },
@@ -811,7 +811,7 @@ class MainActivity : ComponentActivity() {
                         items += BubbleItem(-m.id, false, null, date, "", system = true)
                     }
                     if (m.isEvent) {
-                        items += BubbleItem(m.id, false, null, listOfNotNull(m.sender, m.body).joinToString(": ").takeIf { m.body.startsWith("Group") } ?: m.body, "", system = true)
+                        items += BubbleItem(m.id, false, null, if (current.isGroup) listOfNotNull(m.sender, m.body).joinToString(": ") else m.body, "", system = true)
                         continue
                     }
                     val groupedWithPrev = i > 0 && sameBurst(messages[i - 1], m)
@@ -878,7 +878,7 @@ class MainActivity : ComponentActivity() {
             showSenders = current.isGroup,
             largeText = settings.largeText,
             enterSends = settings.enterSends,
-            replyingTo = replyTo?.let { target -> messages.firstOrNull { it.id == target } }?.let { "${it.sender ?: "You"}: ${messagePreview(it)}" },
+            replyingTo = replyTo?.let { target -> messages.firstOrNull { it.id == target } }?.let { "${it.sender ?: getString(com.kongeskog.still.bridge.R.string.label_you)}: ${messagePreview(it)}" },
             onCancelReply = onReplyDone,
             onBack = onBack,
             onDetails = onDetails,
@@ -1115,7 +1115,7 @@ class MainActivity : ComponentActivity() {
             SettingsUi(
                 number = account?.number ?: getString(R.string.app_unknown),
                 device = if (account?.deviceId == 1) getString(R.string.app_main_device) else getString(R.string.linked_device_n, account?.deviceId ?: 0),
-                connection = connectionText(connection),
+                connection = client.connectionText(connection),
                 isMain = account?.deviceId == 1,
                 signedOut = connection == "Signed out by Signal. Link again.",
                 updateDue = client.updateDue, librariesUpdated = client.librariesUpdated,
@@ -1138,17 +1138,6 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    /** The client reports connection states in English; only the screen is translated. */
-    private fun connectionText(state: String): String = when (state) {
-        "Connected" -> getString(R.string.app_connected)
-        "Connecting…" -> getString(R.string.app_connecting)
-        "Not connected" -> getString(R.string.app_not_connected)
-        "Signed out by Signal. Link again." -> getString(R.string.app_signed_out)
-        "Signal no longer accepts this version. Still needs updating." ->
-            getString(R.string.app_signal_version_unsupported)
-        else -> state
-    }
-
     private fun messagePreview(m: com.kongeskog.still.bridge.ChatMessage): String =
         m.body.ifEmpty {
             val att = m.attachments.firstOrNull()
@@ -1162,11 +1151,11 @@ class MainActivity : ComponentActivity() {
 
     private fun duration(seconds: Int): String = when {
         seconds == 0 -> getString(R.string.app_off)
-        seconds % 604800 == 0 -> "${seconds / 604800} wk"
-        seconds % 86400 == 0 -> "${seconds / 86400} d"
-        seconds % 3600 == 0 -> "${seconds / 3600} h"
-        seconds % 60 == 0 -> "${seconds / 60} min"
-        else -> "$seconds s"
+        seconds % 604800 == 0 -> getString(com.kongeskog.still.bridge.R.string.label_weeks, "${seconds / 604800}")
+        seconds % 86400 == 0 -> getString(com.kongeskog.still.bridge.R.string.label_days, "${seconds / 86400}")
+        seconds % 3600 == 0 -> getString(com.kongeskog.still.bridge.R.string.label_hours, "${seconds / 3600}")
+        seconds % 60 == 0 -> getString(com.kongeskog.still.bridge.R.string.label_minutes, "${seconds / 60}")
+        else -> getString(com.kongeskog.still.bridge.R.string.label_seconds, "$seconds")
     }
 
     private fun fullTime(time: Long): String =
