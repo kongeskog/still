@@ -27,6 +27,7 @@ use still_store::chats::{
 };
 
 use crate::Result;
+use crate::labels::{Labels, SharedLabels, fill};
 use crate::platform::{EventSink, NewMessage};
 
 const VOICE_FLAG: u32 = 1;
@@ -43,14 +44,21 @@ pub struct EnvelopeProcessor {
     store: StillStore,
     self_aci: String,
     events: Arc<dyn EventSink>,
+    labels: Arc<SharedLabels>,
 }
 
 impl EnvelopeProcessor {
-    pub fn new(store: StillStore, self_aci: String, events: Arc<dyn EventSink>) -> Self {
+    pub fn new(
+        store: StillStore,
+        self_aci: String,
+        events: Arc<dyn EventSink>,
+        labels: Arc<SharedLabels>,
+    ) -> Self {
         Self {
             store,
             self_aci,
             events,
+            labels,
         }
     }
 
@@ -170,6 +178,7 @@ impl EnvelopeProcessor {
         file: Option<AttachmentRow>,
     ) -> Result<Option<i64>> {
         let now = now_millis();
+        let labels = self.labels.get();
         let id = self.store.transaction(|conn| {
             let dao = ChatDao::new(conn);
             let Some(thread) = dao.thread(thread_id)? else {
@@ -193,13 +202,13 @@ impl EnvelopeProcessor {
                     } else {
                         let first = dao.attachments_of(q.id)?.into_iter().next();
                         let label = match first {
-                            Some(a) if a.voice_note => "Voice note".to_string(),
-                            Some(a) if a.content_type.starts_with("image/") => "Photo".to_string(),
+                            Some(a) if a.voice_note => labels.voice_note.clone(),
+                            Some(a) if a.content_type.starts_with("image/") => labels.photo.clone(),
                             Some(a) => a
                                 .file_name
                                 .filter(|n| !n.trim().is_empty())
-                                .unwrap_or_else(|| "File".to_string()),
-                            None => "Attachment".to_string(),
+                                .unwrap_or_else(|| labels.file.clone()),
+                            None => labels.attachment.clone(),
                         };
                         Some(label)
                     }
@@ -230,11 +239,11 @@ impl EnvelopeProcessor {
 
             let fallback_kind = file.as_ref().map(|f| {
                 if f.voice_note {
-                    "Voice note"
+                    labels.voice_note.as_str()
                 } else if f.content_type.starts_with("image/") {
-                    "Photo"
+                    labels.photo.as_str()
                 } else {
-                    "File"
+                    labels.file.as_str()
                 }
             });
             if let Some(mut f) = file {
@@ -256,7 +265,7 @@ impl EnvelopeProcessor {
             };
             dao.edit_message(message_id, Some(text), at)?;
             if dao.last_message(target.thread_id)?.map(|m| m.id) == Some(message_id) {
-                let snip = make_snippet_count(Some(text), 0);
+                let snip = make_snippet_count(&self.labels.get(), Some(text), 0);
                 dao.set_snippet(target.thread_id, Some(&snip))?;
             }
             Ok(())
@@ -273,7 +282,11 @@ impl EnvelopeProcessor {
             dao.delete_message(message_id)?;
             clean_up_orphans(&dao)?;
             let snip = match dao.last_message(target.thread_id)? {
-                Some(last) => make_snippet_count(last.body.as_deref(), last.attachment_count),
+                Some(last) => make_snippet_count(
+                    &self.labels.get(),
+                    last.body.as_deref(),
+                    last.attachment_count,
+                ),
                 None => String::new(),
             };
             dao.set_snippet(target.thread_id, Some(&snip))?;
@@ -352,7 +365,7 @@ impl EnvelopeProcessor {
             return Ok(None);
         };
         self.apply_changes(dao, message, Some(sender))?;
-        if let Some(ev) = event_text(message) {
+        if let Some(ev) = event_text(&self.labels.get(), message) {
             insert_event(dao, thread, Some(sender), sent_at, now, &ev, false)?;
         }
         if !displayable {
@@ -374,7 +387,10 @@ impl EnvelopeProcessor {
         };
         Ok(Some(NewMessage {
             thread_id: thread,
-            body: make_snippet(body.as_deref(), message_kind_label(message)),
+            body: make_snippet(
+                body.as_deref(),
+                message_kind_label(&self.labels.get(), message),
+            ),
             message_id: id,
         }))
     }
@@ -421,7 +437,7 @@ impl EnvelopeProcessor {
             return Ok(None);
         };
         self.apply_changes(dao, message, None)?;
-        let ev = event_text(message);
+        let ev = event_text(&self.labels.get(), message);
         if let Some(ref ev_text) = ev {
             insert_event(dao, thread, None, sent_at, now, ev_text, false)?;
         }
@@ -491,7 +507,11 @@ impl EnvelopeProcessor {
             dao.delete_message(target.id)?;
             clean_up_orphans(dao)?;
             let snip = match dao.last_message(target.thread_id)? {
-                Some(last) => make_snippet_count(last.body.as_deref(), last.attachment_count),
+                Some(last) => make_snippet_count(
+                    &self.labels.get(),
+                    last.body.as_deref(),
+                    last.attachment_count,
+                ),
                 None => String::new(),
             };
             dao.set_snippet(target.thread_id, Some(&snip))?;
@@ -523,7 +543,7 @@ impl EnvelopeProcessor {
         let rev_at = dm.timestamp.map(|t| t as i64).unwrap_or(now);
         dao.edit_message(target.id, Some(&body), rev_at)?;
         if dao.last_message(target.thread_id)?.map(|m| m.id) == Some(target.id) {
-            let snip = make_snippet_count(Some(&body), target.attachment_count);
+            let snip = make_snippet_count(&self.labels.get(), Some(&body), target.attachment_count);
             dao.set_snippet(target.thread_id, Some(&snip))?;
         }
         Ok(())
@@ -584,10 +604,11 @@ impl EnvelopeProcessor {
         if dao.thread(thread)?.is_some_and(|t| t.blocked) {
             return Ok(None);
         }
+        let labels = self.labels.get();
         let text = if offer.r#type() == call_message::offer::Type::OfferVideoCall {
-            "Video call"
+            &labels.video_call
         } else {
-            "Voice call"
+            &labels.voice_call
         };
         // CallMessage.Offer.id is a random 64-bit call identifier, NEVER a timestamp.
         let sent_at = server_timestamp.filter(|&ts| ts > 0).unwrap_or(now);
@@ -606,6 +627,7 @@ impl EnvelopeProcessor {
         dao: &ChatDao<'_>,
         message: &DataMessage,
     ) -> still_store::Result<Option<String>> {
+        let labels = self.labels.get();
         let mut body = message.body.clone();
         if let Some(ref mut text) = body {
             // Signal mention offsets are UTF-16 code units; replace from highest start downward.
@@ -635,10 +657,10 @@ impl EnvelopeProcessor {
                 }
                 let aci_str = aci.service_id_string();
                 let name = if aci_str == self.self_aci {
-                    "you".to_string()
+                    labels.mention_you.clone()
                 } else {
                     dao.name_of(&aci_str)?
-                        .unwrap_or_else(|| "someone".to_string())
+                        .unwrap_or_else(|| labels.mention_someone.clone())
                 };
                 let replacement: Vec<u16> = format!("@{name}").encode_utf16().collect();
                 utf16.splice(start..end, replacement);
@@ -664,21 +686,21 @@ impl EnvelopeProcessor {
         }
 
         let placeholder = if message.is_view_once == Some(true) {
-            Some("View-once media. Open it in Signal.")
+            Some(&labels.view_once_unsupported)
         } else if let Some(sticker) = message.sticker.as_ref() {
             if sticker.data.is_some() {
                 None
             } else {
-                Some("Sticker")
+                Some(&labels.sticker)
             }
         } else if !message.contact.is_empty() {
-            Some("Contact")
+            Some(&labels.contact)
         } else if message.poll_create.is_some() {
-            Some("Poll. Open it in Signal.")
+            Some(&labels.poll_unsupported)
         } else if message.payment.is_some() {
-            Some("Payment")
+            Some(&labels.payment)
         } else if message.gift_badge.is_some() {
-            Some("Badge")
+            Some(&labels.badge)
         } else {
             None
         };
@@ -701,6 +723,7 @@ impl EnvelopeProcessor {
         if dao.count_message(thread, sent_at, sender_id)? > 0 {
             return Ok(None);
         }
+        let labels = self.labels.get();
         let expires_in = message.expire_timer.unwrap_or(0) as i32;
         let expire_started =
             expire_started_at.or_else(|| (sender_id.is_none() && expires_in > 0).then_some(now));
@@ -710,7 +733,7 @@ impl EnvelopeProcessor {
                     .text
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Attachment")
+                    .unwrap_or(&labels.attachment)
                     .to_string();
                 let qa =
                     match parse_service_id(q.author_aci.as_deref(), q.author_aci_binary.as_deref())
@@ -771,7 +794,7 @@ impl EnvelopeProcessor {
             })?;
         }
 
-        let snip = make_snippet(body, message_kind_label(message));
+        let snip = make_snippet(body, message_kind_label(&self.labels.get(), message));
         dao.touch_thread(thread, sent_at, Some(&snip), unread_delta)?;
         Ok(Some(id))
     }
@@ -965,13 +988,13 @@ fn is_displayable(message: &DataMessage, body: Option<&str>) -> bool {
             || message.sticker.as_ref().is_some_and(|s| s.data.is_some()))
 }
 
-fn event_text(message: &DataMessage) -> Option<String> {
+fn event_text(labels: &Labels, message: &DataMessage) -> Option<String> {
     if (message.flags.unwrap_or(0) & FLAG_TIMER_UPDATE) != 0 {
         let secs = message.expire_timer.unwrap_or(0);
         return Some(if secs == 0 {
-            "Disappearing messages turned off".into()
+            labels.timer_off.clone()
         } else {
-            format!("Disappearing messages set to {}", format_duration(secs))
+            fill(&labels.timer_set, labels.duration(secs))
         });
     }
     if message
@@ -983,40 +1006,26 @@ fn event_text(message: &DataMessage) -> Option<String> {
         && message.reaction.is_none()
         && message.delete.is_none()
     {
-        return Some("Group updated".into());
+        return Some(labels.group_updated.clone());
     }
     None
 }
 
-fn format_duration(seconds: u32) -> String {
-    if seconds.is_multiple_of(604_800) {
-        format!("{} wk", seconds / 604_800)
-    } else if seconds.is_multiple_of(86_400) {
-        format!("{} d", seconds / 86_400)
-    } else if seconds.is_multiple_of(3_600) {
-        format!("{} h", seconds / 3_600)
-    } else if seconds.is_multiple_of(60) {
-        format!("{} min", seconds / 60)
-    } else {
-        format!("{seconds} s")
-    }
-}
-
-fn message_kind_label(message: &DataMessage) -> Option<&'static str> {
+fn message_kind_label<'a>(labels: &'a Labels, message: &DataMessage) -> Option<&'a str> {
     if message.sticker.is_some() {
-        return Some("Sticker");
+        return Some(&labels.sticker);
     }
     let first = message.attachments.first()?;
     if (first.flags.unwrap_or(0) & VOICE_FLAG) != 0 {
-        Some("Voice note")
+        Some(&labels.voice_note)
     } else if first
         .content_type
         .as_deref()
         .is_some_and(|ct| ct.starts_with("image/"))
     {
-        Some("Photo")
+        Some(&labels.photo)
     } else {
-        Some("File")
+        Some(&labels.file)
     }
 }
 
@@ -1028,8 +1037,11 @@ fn make_snippet(body: Option<&str>, kind: Option<&str>) -> String {
     }
 }
 
-fn make_snippet_count(body: Option<&str>, attachments: i32) -> String {
-    make_snippet(body, (attachments > 0).then_some("Attachment"))
+fn make_snippet_count(labels: &Labels, body: Option<&str>, attachments: i32) -> String {
+    make_snippet(
+        body,
+        (attachments > 0).then_some(labels.attachment.as_str()),
+    )
 }
 
 #[cfg(test)]
@@ -1067,6 +1079,7 @@ mod tests {
             store.clone(),
             "11111111-1111-1111-1111-111111111111".into(),
             Arc::new(TestSink),
+            Arc::default(),
         );
         let offer = call_message::Offer {
             id: Some(9_000_000_000_000_000_000u64),
@@ -1196,7 +1209,8 @@ mod tests {
         });
         let self_aci = "11111111-1111-1111-1111-111111111111";
         let peer_aci = "22222222-2222-2222-2222-222222222222";
-        let proc = EnvelopeProcessor::new(store.clone(), self_aci.into(), sink.clone());
+        let proc =
+            EnvelopeProcessor::new(store.clone(), self_aci.into(), sink.clone(), Arc::default());
 
         let master_key = vec![0x42u8; 32];
         let group_id = still_signal::directory::group_id_b64_from_master_key([0x42u8; 32]);
