@@ -45,9 +45,13 @@ sealed interface LinkState {
     data class Failed(val reason: String) : LinkState
 }
 
+/** Inspected capabilities of a scanned `sgnl://linkdevice` QR code. */
+data class LinkCodeInfo(val valid: Boolean, val supportsHistoryTransfer: Boolean)
+
 /** Outcome of adding another device; the UI turns this into localized text. */
 sealed interface LinkDeviceResult {
     data object Linked : LinkDeviceResult
+    data class LinkedWithoutHistory(val reason: String) : LinkDeviceResult
     data object BadCode : LinkDeviceResult
     data object LimitReached : LinkDeviceResult
     data object NotPrimary : LinkDeviceResult
@@ -148,6 +152,10 @@ class SignalClient private constructor(private val context: Context) {
     /** What the import of earlier messages is doing, or null when it is not running. */
     val history: StateFlow<String?> = _history
 
+    private val _linkTransferStatus = MutableStateFlow<String?>(null)
+    /** Live status while linking a secondary device and exporting history from this primary. */
+    val linkTransferStatus: StateFlow<String?> = _linkTransferStatus
+
     private val _typing = MutableStateFlow<Set<Long>>(emptySet())
     /** Conversations in which someone is typing right now. */
     val typing: StateFlow<Set<Long>> = _typing
@@ -223,6 +231,10 @@ class SignalClient private constructor(private val context: Context) {
 
         override fun onHistoryStatus(status: String?) {
             _history.value = status
+        }
+
+        override fun onLinkTransferStatus(status: String?) {
+            _linkTransferStatus.value = status
         }
 
         override fun onLinkState(state: FfiLinkState) {
@@ -367,14 +379,28 @@ class SignalClient private constructor(private val context: Context) {
         }
     }
 
+    /** Inspects a scanned `sgnl://linkdevice` QR code before confirming. */
+    fun inspectLinkCode(code: String): LinkCodeInfo = try {
+        val info = core().inspectLinkCode(code)
+        LinkCodeInfo(info.valid, info.supportsHistoryTransfer)
+    } catch (_: Exception) {
+        LinkCodeInfo(valid = false, supportsHistoryTransfer = false)
+    }
+
+    /** Cancels an in-flight primary-side device link / history transfer. */
+    fun cancelLinkDevice() {
+        runCatching { core().cancelLinkOtherDevice() }
+    }
+
     /**
      * Adds the device named by a scanned `sgnl://linkdevice` code, from this phone as the
-     * account's main device.
+     * account's main device, optionally exporting and uploading message history.
      */
-    suspend fun linkDevice(code: String): LinkDeviceResult = withContext(Dispatchers.IO) {
+    suspend fun linkDevice(code: String, transferHistory: Boolean = false): LinkDeviceResult = withContext(Dispatchers.IO) {
         try {
-            when (val outcome = core().linkOtherDevice(code)) {
+            when (val outcome = core().linkOtherDevice(code, transferHistory)) {
                 FfiLinkDeviceOutcome.Linked -> LinkDeviceResult.Linked
+                is FfiLinkDeviceOutcome.LinkedWithoutHistory -> LinkDeviceResult.LinkedWithoutHistory(outcome.reason)
                 FfiLinkDeviceOutcome.BadCode -> LinkDeviceResult.BadCode
                 FfiLinkDeviceOutcome.LimitReached -> LinkDeviceResult.LimitReached
                 FfiLinkDeviceOutcome.NotPrimary -> LinkDeviceResult.NotPrimary
@@ -384,6 +410,8 @@ class SignalClient private constructor(private val context: Context) {
         } catch (e: Exception) {
             Log.w("StillLink", "Linking another device failed: ${e.javaClass.simpleName}")
             LinkDeviceResult.Failed("")
+        } finally {
+            _linkTransferStatus.value = null
         }
     }
 

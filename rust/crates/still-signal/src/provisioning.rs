@@ -437,9 +437,18 @@ struct ProvisioningEnvelopeBody<'a> {
     body: &'a str,
 }
 
-/// Parses a Signal `sgnl://linkdevice?uuid=...&pub_key=...` QR URI shown by Signal Desktop or
-/// another secondary device.
-pub fn parse_link_uri(uri: &str) -> Result<(String, PublicKey)> {
+/// Parsed fields from a secondary device's `sgnl://linkdevice?...` QR URI.
+#[derive(Debug, Clone)]
+pub struct LinkUriInfo {
+    pub device_identifier: String,
+    pub public_key: PublicKey,
+    pub supports_history_transfer: bool,
+    pub supports_numberless: bool,
+}
+
+/// Parses a Signal `sgnl://linkdevice?uuid=...&pub_key=...&capabilities=...` QR URI shown by
+/// Signal Desktop or another secondary device.
+pub fn parse_link_uri_info(uri: &str) -> Result<LinkUriInfo> {
     let parsed =
         url::Url::parse(uri.trim()).map_err(|_| SignalError::Crypto("invalid link URI"))?;
     if parsed.scheme() != "sgnl" || parsed.host_str() != Some("linkdevice") {
@@ -447,19 +456,41 @@ pub fn parse_link_uri(uri: &str) -> Result<(String, PublicKey)> {
     }
     let mut uuid: Option<String> = None;
     let mut pub_key_b64: Option<String> = None;
+    let mut supports_history_transfer = false;
+    let mut supports_numberless = false;
     for (k, v) in parsed.query_pairs() {
         match k.as_ref() {
             "uuid" if !v.trim().is_empty() => uuid = Some(v.into_owned()),
             "pub_key" if !v.trim().is_empty() => pub_key_b64 = Some(v.into_owned()),
+            "capabilities" => {
+                for cap in v.split(',').map(str::trim) {
+                    if cap == "backup5" {
+                        supports_history_transfer = true;
+                    } else if matches!(cap, "nopni" | "nopni2") {
+                        supports_numberless = true;
+                    }
+                }
+            }
             _ => {}
         }
     }
-    let device_id = uuid.ok_or(SignalError::Crypto("link URI missing uuid"))?;
+    let device_identifier = uuid.ok_or(SignalError::Crypto("link URI missing uuid"))?;
     let pub_key_raw = pub_key_b64.ok_or(SignalError::Crypto("link URI missing pub_key"))?;
     let key_bytes = decode_flexible_b64(pub_key_raw.trim())
         .ok_or(SignalError::Crypto("link URI invalid base64 pub_key"))?;
-    let pub_key = PublicKey::deserialize(&key_bytes)?;
-    Ok((device_id, pub_key))
+    let public_key = PublicKey::deserialize(&key_bytes)?;
+    Ok(LinkUriInfo {
+        device_identifier,
+        public_key,
+        supports_history_transfer,
+        supports_numberless,
+    })
+}
+
+/// Parses a Signal `sgnl://linkdevice?uuid=...&pub_key=...` QR URI into `(uuid, pub_key)`.
+pub fn parse_link_uri(uri: &str) -> Result<(String, PublicKey)> {
+    let info = parse_link_uri_info(uri)?;
+    Ok((info.device_identifier, info.public_key))
 }
 
 fn decode_flexible_b64(s: &str) -> Option<Vec<u8>> {
@@ -581,13 +612,28 @@ pub async fn fetch_provisioning_code(auth_ws: &ChatConnection) -> Result<Provisi
     })
 }
 
+/// Device identity returned by `GET /v1/devices/wait_for_linked_device/{token}` on HTTP 200.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkedDeviceRegistration {
+    pub id: u8,
+    pub registration_id: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WaitForLinkedDeviceJson {
+    id: u32,
+    registration_id: u32,
+}
+
 /// Waits until the new device has finished linking (`GET /v1/devices/wait_for_linked_device/{id}`).
-/// The server answers 204 when the timeout passes without a device, 200 once one is linked.
+/// The server answers 204 when the timeout passes without a device, 200 with `{ id, registrationId }`
+/// once one is linked.
 pub async fn wait_for_linked_device(
     auth_ws: &ChatConnection,
     token_identifier: &str,
     timeout_secs: u64,
-) -> Result<bool> {
+) -> Result<Option<LinkedDeviceRegistration>> {
     let path = format!(
         "/v1/devices/wait_for_linked_device/{}?timeout={}",
         encode_path_segment(token_identifier),
@@ -603,10 +649,27 @@ pub async fn wait_for_linked_device(
     )
     .await?;
     if reply.status == StatusCode::NO_CONTENT {
-        return Ok(false);
+        return Ok(None);
     }
-    reply.ensure_success("/v1/devices/wait_for_linked_device")?;
-    Ok(true)
+    if reply.status == StatusCode::TOO_MANY_REQUESTS {
+        let secs = reply
+            .headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(5)
+            .clamp(1, 300);
+        return Err(SignalError::RateLimited(Duration::from_secs(secs)));
+    }
+    let reply = reply.ensure_success("/v1/devices/wait_for_linked_device")?;
+    let parsed: WaitForLinkedDeviceJson = serde_json::from_slice(&reply.body)
+        .map_err(|e| SignalError::Transport(format!("parse wait_for_linked_device json: {e}")))?;
+    let id = u8::try_from(parsed.id)
+        .map_err(|_| SignalError::Transport("linked device id out of range".into()))?;
+    Ok(Some(LinkedDeviceRegistration {
+        id,
+        registration_id: parsed.registration_id,
+    }))
 }
 
 /// Delivers an encrypted [`ProvisionEnvelope`] to a waiting secondary device (`PUT /v1/provisioning/{id}`).
@@ -666,6 +729,16 @@ mod tests {
 
         let uri_no_transfer = build_link_uri("abc+123==", secondary.public_key(), false);
         assert!(uri_no_transfer.ends_with("&capabilities=nopni,nopni2"));
+
+        let info_with = parse_link_uri_info(&uri).unwrap();
+        assert_eq!(info_with.device_identifier, "abc+123==");
+        assert_eq!(info_with.public_key, *secondary.public_key());
+        assert!(info_with.supports_history_transfer);
+        assert!(info_with.supports_numberless);
+
+        let info_without = parse_link_uri_info(&uri_no_transfer).unwrap();
+        assert!(!info_without.supports_history_transfer);
+        assert!(info_without.supports_numberless);
 
         let (parsed_uuid, parsed_key) = parse_link_uri(&uri).unwrap();
         assert_eq!(parsed_uuid, "abc+123==");

@@ -1,7 +1,9 @@
 package com.kongeskog.still.ui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -205,6 +207,45 @@ fun ConfirmScreen(title: String, line: String, action: String, busy: Boolean, er
     Screen(title, onBack) {
         TextMMD(error ?: line, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
         PrimaryButton(if (busy) stringResource(R.string.working) else action, Modifier.fillMaxWidth().padding(horizontal = 16.dp), enabled = !busy, onClick = onConfirm)
+    }
+}
+
+/** Confirmation screen for linking another device, with optional message history transfer toggle and live progress. */
+@Composable
+fun LinkConfirmScreen(
+    title: String,
+    line: String,
+    action: String,
+    supportsHistoryTransfer: Boolean,
+    transferHistory: Boolean,
+    onTransferHistoryChange: (Boolean) -> Unit,
+    busy: Boolean,
+    status: String?,
+    error: String?,
+    onBack: () -> Unit,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    Screen(title, onBack = { if (busy) onCancel() else onBack() }) {
+        TextMMD(error ?: status ?: line, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
+        if (supportsHistoryTransfer && !busy) {
+            SwitchRow(stringResource(R.string.transfer_history), transferHistory, onTransferHistoryChange)
+            Spacer(Modifier.height(16.dp))
+        }
+        PrimaryButton(
+            if (busy) (status ?: stringResource(R.string.working)) else action,
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            enabled = !busy,
+            onClick = onConfirm,
+        )
+        if (busy) {
+            Spacer(Modifier.height(12.dp))
+            SecondaryButton(
+                stringResource(R.string.cancel),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                onClick = onCancel,
+            )
+        }
     }
 }
 

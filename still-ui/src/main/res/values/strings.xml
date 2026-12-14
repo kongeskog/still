@@ -36,7 +36,7 @@
     <string name="file">File</string>
     <string name="group_name">Group name</string>
     <string name="hide_keyboard">Hide keyboard</string>
-    <string name="in_signal_settings_linked_devices_link_a">In Signal: Settings &gt; Linked devices &gt; Link a new device.</string>
+    <string name="in_signal_settings_linked_devices_link_a">In Signal: Settings &gt; Linked devices &gt; Link a new device. In Still: Settings &gt; Account &gt; Linked devices.</string>
     <string name="large_text">Large text</string>
     <string name="last_active">Last active %1$s</string>
     <string name="last_result">Last result</string>

@@ -35,6 +35,9 @@
     <string name="tap_to_load"> · tap to load</string>
     <string name="app_not_connected">Not connected</string>
     <string name="app_device_linked">Device linked.</string>
+    <string name="app_device_linked_with_history">Device linked and history transferred.</string>
+    <string name="app_device_linked_without_history">Device linked (history transfer skipped: %1$s).</string>
+    <string name="app_device_linked_history_cancelled">Device linked (history transfer cancelled).</string>
     <string name="app_link_device">Link this device?</string>
     <string name="app_link_warning">It will read every message and can write as you. Only link a device you hold.</string>
     <string name="app_link">Link</string>

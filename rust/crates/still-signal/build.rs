@@ -1,5 +1,6 @@
 fn main() {
     let protos = [
+        "proto/Backup.proto",
         "proto/DeviceName.proto",
         "proto/Groups.proto",
         "proto/Provisioning.proto",

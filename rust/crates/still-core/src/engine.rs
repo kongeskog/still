@@ -5,7 +5,7 @@
 //! consumed by Android (`still-ffi` / BoltFFI) and future desktop/CLI frontends.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -230,6 +230,7 @@ pub trait EngineEventSink: Send + Sync {
     fn on_read_elsewhere(&self, _thread_id: i64) {}
     fn on_typing(&self, _thread_id: i64, _started: bool) {}
     fn on_history_status(&self, _status: Option<String>) {}
+    fn on_link_transfer_status(&self, _status: Option<String>) {}
     fn on_link_state(&self, _state: LinkState) {}
     fn on_incoming_call(&self, _call: DecodedCallSignaling) {}
 }
@@ -268,6 +269,7 @@ pub struct StillEngine {
     runtime: Runtime,
     session: StdMutex<Option<Arc<RunningSession>>>,
     link_task: StdMutex<Option<JoinHandle<()>>>,
+    link_other_cancel: Arc<AtomicBool>,
 }
 
 impl StillEngine {
@@ -332,6 +334,7 @@ impl StillEngine {
             runtime,
             session: StdMutex::new(None),
             link_task: StdMutex::new(None),
+            link_other_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -627,6 +630,7 @@ impl StillEngine {
                 if let Some(auth_ws) = sess.receive_loop.active_connection().await {
                     sess.directory.refresh(&auth_ws).await;
                     sess.send_notify.notify_one();
+                    let _ = sess.attachments.fetch_new().await;
                     events.on_data_changed();
                 }
             });
@@ -1560,19 +1564,60 @@ impl StillEngine {
         })
     }
 
-    /// Links another device (such as Signal Desktop) from this primary device using a scanned QR URI.
-    pub fn link_other_device(&self, qr_text: &str) -> linking::LinkDeviceOutcome {
+    /// Inspects a scanned `sgnl://linkdevice` QR URI before linking.
+    pub fn inspect_link_code(&self, qr_text: &str) -> linking::LinkCodeInfo {
+        linking::inspect_link_code(qr_text)
+    }
+
+    /// Requests cancellation of an in-flight primary-side device link / history transfer.
+    pub fn cancel_link_other_device(&self) {
+        self.link_other_cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Links another device (such as Signal Desktop or another Still install) from this primary
+    /// device using a scanned QR URI, optionally exporting and uploading message history.
+    pub fn link_other_device(
+        &self,
+        qr_text: &str,
+        transfer_history: bool,
+    ) -> linking::LinkDeviceOutcome {
         let Some(sess) = self.running_session() else {
             return linking::LinkDeviceOutcome::NotConnected;
         };
+        self.link_other_cancel.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.link_other_cancel);
+        let transport = Arc::clone(&self.transport);
         let store = self.store.clone();
+        let attachments = Arc::clone(&sess.attachments);
+        let work_dir = self
+            .attachments_dir
+            .parent()
+            .unwrap_or(&self.attachments_dir)
+            .join("transfer_tmp");
+        let events = Arc::clone(&self.events);
         let qr = qr_text.to_owned();
         self.runtime.block_on(async move {
             let Some(auth_ws) = sess.receive_loop.active_connection().await else {
                 return linking::LinkDeviceOutcome::NotConnected;
             };
-            let outcome = linking::link_other_device(&auth_ws, &store, &qr).await;
-            if outcome == linking::LinkDeviceOutcome::Linked {
+            let outcome = linking::link_other_device(
+                &transport,
+                &auth_ws,
+                &store,
+                &attachments,
+                &work_dir,
+                &qr,
+                transfer_history,
+                |status| events.on_link_transfer_status(status.map(ToOwned::to_owned)),
+                || cancel.load(Ordering::SeqCst),
+            )
+            .await;
+            events.on_link_transfer_status(None);
+            if matches!(
+                outcome,
+                linking::LinkDeviceOutcome::Linked
+                    | linking::LinkDeviceOutcome::LinkedWithoutHistory(_)
+            ) {
                 sess.send_queue.clear_no_linked_devices_cache();
             }
             outcome
@@ -1857,6 +1902,7 @@ impl EventSink for EngineBridgeSink {
                 if let Some(auth_ws) = sess.receive_loop.active_connection().await {
                     sess.directory.refresh(&auth_ws).await;
                     sess.send_notify.notify_one();
+                    let _ = sess.attachments.fetch_new().await;
                     events.on_data_changed();
                 }
             });

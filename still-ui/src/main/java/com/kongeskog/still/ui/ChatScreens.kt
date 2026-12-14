@@ -84,44 +84,61 @@ fun ConversationListScreen(
     archived: Int = 0, onArchived: () -> Unit = {},
     /** Set when this screen is itself the archive. */
     onBack: (() -> Unit)? = null,
+    /** Optional tap action for actionable status bars (e.g. "Signed out by Signal. Link again."). */
+    onStatusClick: (() -> Unit)? = null,
 ) {
-    Screen(if (onBack != null) stringResource(R.string.archived) else "Still", onBack, label = status, actions = {
+    Screen(if (onBack != null) stringResource(R.string.archived) else "Still", onBack, actions = {
         if (onBack == null) {
             BarAction(Icons.Search, stringResource(R.string.search), onSearch)
             BarAction(Icons.Settings, stringResource(R.string.settings), onSettings)
             BarPrimary(Icons.Plus, stringResource(R.string.new_message), onNew)
         }
     }) {
-        if (threads.isEmpty() && archived == 0) {
-            // A new account's first screen: say why it is empty and where to start.
-            TextMMD(stringResource(R.string.no_conversations_yet_tap_to_write_to_som), Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
-        }
-        LazyColumn(Modifier.fillMaxSize()) {
-            items(threads.size, key = { threads[it].id }) { i ->
-                val thread = threads[i]
-                val unread = thread.unread > 0
-                Column(
-                    Modifier.fillMaxWidth().height(72.dp).clickable { onOpen(thread.id) }.padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).fillMaxWidth()) {
+            if (threads.isEmpty() && archived == 0) {
+                // A new account's first screen: say why it is empty and where to start.
+                TextMMD(stringResource(R.string.no_conversations_yet_tap_to_write_to_som), Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(threads.size, key = { threads[it].id }) { i ->
+                    val thread = threads[i]
+                    val unread = thread.unread > 0
+                    Column(
+                        Modifier.fillMaxWidth().height(72.dp).clickable { onOpen(thread.id) }.padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextMMD(
+                                thread.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            // Unread is a solid dot and a bold preview, never a colour.
+                            if (unread) Box(Modifier.padding(end = 6.dp).size(10.dp).background(Color.Black, CircleShape))
+                            TextMMD(thread.time, style = MaterialTheme.typography.bodySmall)
+                        }
                         TextMMD(
-                            thread.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
+                            thread.snippet, style = MaterialTheme.typography.bodyMedium, fontWeight = if (unread) FontWeight.Bold else FontWeight.Normal,
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
-                        Spacer(Modifier.width(8.dp))
-                        // Unread is a solid dot and a bold preview, never a colour.
-                        if (unread) Box(Modifier.padding(end = 6.dp).size(10.dp).background(Color.Black, CircleShape))
-                        TextMMD(thread.time, style = MaterialTheme.typography.bodySmall)
                     }
-                    TextMMD(
-                        thread.snippet, style = MaterialTheme.typography.bodyMedium, fontWeight = if (unread) FontWeight.Bold else FontWeight.Normal,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+                    DottedDivider()
                 }
-                DottedDivider()
+                if (archived > 0) item(key = "archived") { NavRow(stringResource(R.string.archived), "$archived", onArchived) }
             }
-            if (archived > 0) item(key = "archived") { NavRow(stringResource(R.string.archived), "$archived", onArchived) }
+        }
+        if (status != null) {
+            HorizontalDividerMMD()
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .then(if (onStatusClick != null) Modifier.clickable(onClick = onStatusClick) else Modifier)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextMMD(status, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (onStatusClick != null) Icon(Icons.Chevron, null, Modifier.size(20.dp))
+            }
         }
     }
 }

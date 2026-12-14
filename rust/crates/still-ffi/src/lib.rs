@@ -235,9 +235,17 @@ pub struct FfiLinkedDevice {
 }
 
 #[data]
+#[derive(Clone, Copy, Debug)]
+pub struct FfiLinkCodeInfo {
+    pub valid: bool,
+    pub supports_history_transfer: bool,
+}
+
+#[data]
 #[derive(Clone, Debug)]
 pub enum FfiLinkDeviceOutcome {
     Linked,
+    LinkedWithoutHistory { reason: String },
     BadCode,
     LimitReached,
     NotPrimary,
@@ -343,6 +351,7 @@ pub trait FfiEventCallback: Send + Sync {
     fn on_read_elsewhere(&self, thread_id: i64);
     fn on_typing(&self, thread_id: i64, started: bool);
     fn on_history_status(&self, status: Option<String>);
+    fn on_link_transfer_status(&self, status: Option<String>);
     fn on_link_state(&self, state: FfiLinkState);
     fn on_incoming_call(&self, call: FfiIncomingCall);
     fn on_log(&self, level: i32, tag: String, message: String);
@@ -405,6 +414,10 @@ impl EngineEventSink for EventAdapter {
 
     fn on_history_status(&self, status: Option<String>) {
         self.0.on_history_status(status);
+    }
+
+    fn on_link_transfer_status(&self, status: Option<String>) {
+        self.0.on_link_transfer_status(status);
     }
 
     fn on_link_state(&self, state: LinkState) {
@@ -778,9 +791,24 @@ impl StillCore {
         self.inner.remove_linked_device(device_id)
     }
 
-    pub fn link_other_device(&self, code: String) -> FfiLinkDeviceOutcome {
-        match self.inner.link_other_device(&code) {
+    pub fn inspect_link_code(&self, code: String) -> FfiLinkCodeInfo {
+        let info = self.inner.inspect_link_code(&code);
+        FfiLinkCodeInfo {
+            valid: info.valid,
+            supports_history_transfer: info.supports_history_transfer,
+        }
+    }
+
+    pub fn cancel_link_other_device(&self) {
+        self.inner.cancel_link_other_device();
+    }
+
+    pub fn link_other_device(&self, code: String, transfer_history: bool) -> FfiLinkDeviceOutcome {
+        match self.inner.link_other_device(&code, transfer_history) {
             still_core::linking::LinkDeviceOutcome::Linked => FfiLinkDeviceOutcome::Linked,
+            still_core::linking::LinkDeviceOutcome::LinkedWithoutHistory(reason) => {
+                FfiLinkDeviceOutcome::LinkedWithoutHistory { reason }
+            }
             still_core::linking::LinkDeviceOutcome::BadCode => FfiLinkDeviceOutcome::BadCode,
             still_core::linking::LinkDeviceOutcome::LimitReached => {
                 FfiLinkDeviceOutcome::LimitReached

@@ -36,7 +36,7 @@
     <string name="file">Datei</string>
     <string name="group_name">Gruppenname</string>
     <string name="hide_keyboard">Tastatur ausblenden</string>
-    <string name="in_signal_settings_linked_devices_link_a">In Signal: Einstellungen &gt; Gekoppelte Geräte &gt; Neues Gerät koppeln.</string>
+    <string name="in_signal_settings_linked_devices_link_a">In Signal: Einstellungen &gt; Gekoppelte Geräte &gt; Neues Gerät koppeln. In Still: Einstellungen &gt; Konto &gt; Gekoppelte Geräte.</string>
     <string name="large_text">Große Schrift</string>
     <string name="last_active">Zuletzt aktiv %1$s</string>
     <string name="last_result">Letztes Ergebnis</string>

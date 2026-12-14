@@ -14,6 +14,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
+aes = "0.9"
 aes-gcm-siv = "0.12"
 async-trait = "0.1"
 base64 = "0.22"
@@ -52,6 +53,7 @@ zeroizing-alloc = "0.1.1"
 attest = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
 libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
 libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
+libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
 libsignal-net = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
 libsignal-net-chat = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
 libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }

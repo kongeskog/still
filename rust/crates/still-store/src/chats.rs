@@ -1236,6 +1236,83 @@ impl<'a> ChatDao<'a> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    pub fn all_recipients(&self) -> Result<Vec<RecipientRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, aci, pni, e164, name, profileKey, profileName, profileFetchedAt, expireTimerVersion
+             FROM recipient ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_recipient)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_threads(&self) -> Result<Vec<ThreadRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, recipientId, groupId, groupMasterKey, title, lastMessageAt, snippet, unread,
+                    expireTimer, groupRevision, canEdit, muted, pinned, blocked, archived
+             FROM thread ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_thread)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_messages_chronological(&self) -> Result<Vec<MessageRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, threadId, senderId, sentAt, receivedAt, body, attachmentCount, status,
+                    expiresIn, expireStartedAt, unread, quoteText, quoteAuthorId, edited,
+                    quoteSentAt, kind, revisionAt
+             FROM message ORDER BY receivedAt ASC, sentAt ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_message)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn reactions_of(&self, message_id: i64) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT reactorId, emoji FROM reaction WHERE messageId = ?1 ORDER BY rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn group_member_ids(&self, thread_id: i64) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT recipientId FROM group_member WHERE threadId = ?1 ORDER BY recipientId ASC",
+        )?;
+        let rows = stmt
+            .query_map([thread_id], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn all_attachments(&self) -> Result<Vec<AttachmentRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, messageId, pointer, contentType, fileName, size, voiceNote, localPath
+             FROM attachment ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_attachment)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn aci_identity_keys(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT address, identityKey FROM identity WHERE account = 0")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 fn row_to_attachment(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {

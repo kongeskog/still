@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use prost::Message as _;
 use still_signal::SignalError;
 use still_signal::backup::{
     RawProto, derive_history_backup_secrets, open_verified_backup_reader, read_next_backup_frame,
@@ -22,11 +23,12 @@ use still_signal::backup::{
 use still_signal::cdn::{CdnRemoteId, download_cdn_object, wait_for_transfer_archive};
 use still_signal::cipher::parse_aci;
 use still_signal::directory::group_id_b64_from_master_key;
+use still_signal::proto::signalservice::{AttachmentPointer, attachment_pointer};
 use still_signal::transport::SignalTransport;
 use still_store::StillStore;
 use still_store::account::{AccountDao, keys};
 use still_store::chats::{
-    ChatDao, MESSAGE_KIND_NORMAL, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED,
+    AttachmentRow, ChatDao, MESSAGE_KIND_NORMAL, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED,
     MESSAGE_STATUS_READ, MESSAGE_STATUS_SENT, MessageRow, RecipientRow, ThreadRow,
 };
 use tokio::sync::watch;
@@ -591,12 +593,17 @@ fn import_chat_item(
     };
 
     let standard = i.message(11);
-    let body = if let Some(std_msg) = standard.as_ref() {
-        let text = std_msg
-            .message(2)
-            .and_then(|t| render_backup_text(dao, self_aci, &t));
-        text.or_else(|| {
-            std_msg.messages(3).first().map(|file| {
+    let imported_attachments = standard
+        .as_ref()
+        .map(extract_backup_attachments)
+        .unwrap_or_default();
+
+    let (body, snippet_fallback): (Option<String>, Option<String>) =
+        if let Some(std_msg) = standard.as_ref() {
+            let text = std_msg
+                .message(2)
+                .and_then(|t| render_backup_text(dao, self_aci, &t));
+            let media_label = std_msg.messages(3).first().map(|file| {
                 if file.u64(2) == Some(1) {
                     "Voice note".to_owned()
                 } else if file
@@ -608,28 +615,35 @@ fn import_chat_item(
                 } else {
                     "File".to_owned()
                 }
-            })
-        })
-    } else if i.has(13) {
-        Some("Sticker".to_owned())
-    } else if i.has(12) {
-        Some("Contact".to_owned())
-    } else if i.has(18) {
-        Some("View-once media".to_owned())
-    } else if let Some(poll) = i.message(20) {
-        Some(match poll.string(1).filter(|q| !q.trim().is_empty()) {
-            Some(q) => format!("Poll: {q}"),
-            None => "Poll".to_owned(),
-        })
-    } else if i.has(20) {
-        Some("Poll".to_owned())
-    } else {
-        None
-    };
+            });
+            if !imported_attachments.is_empty() {
+                (text, media_label)
+            } else {
+                (text.or(media_label), None)
+            }
+        } else if i.has(13) {
+            (Some("Sticker".to_owned()), None)
+        } else if i.has(12) {
+            (Some("Contact".to_owned()), None)
+        } else if i.has(18) {
+            (Some("View-once media".to_owned()), None)
+        } else if let Some(poll) = i.message(20) {
+            (
+                Some(match poll.string(1).filter(|q| !q.trim().is_empty()) {
+                    Some(q) => format!("Poll: {q}"),
+                    None => "Poll".to_owned(),
+                }),
+                None,
+            )
+        } else if i.has(20) {
+            (Some("Poll".to_owned()), None)
+        } else {
+            (None, None)
+        };
 
-    let Some(body) = body else {
+    if body.is_none() && imported_attachments.is_empty() {
         return Ok(false);
-    };
+    }
     if dao.count_message(thread_id, sent_at, sender_id)? > 0 {
         return Ok(false);
     }
@@ -664,8 +678,8 @@ fn import_chat_item(
         sender_id,
         sent_at,
         received_at,
-        body: Some(body.clone()),
-        attachment_count: 0,
+        body: body.clone(),
+        attachment_count: imported_attachments.len() as i32,
         status,
         expires_in: (i.u64(5).unwrap_or(0) / 1000) as i32,
         expire_started_at: i.i64(4),
@@ -677,6 +691,11 @@ fn import_chat_item(
         kind: MESSAGE_KIND_NORMAL,
         revision_at: None,
     })?;
+
+    for mut att in imported_attachments {
+        att.message_id = msg_id;
+        let _ = dao.insert_attachment(&att);
+    }
 
     if let Some(std_msg) = standard.as_ref() {
         for reaction in std_msg.messages(6) {
@@ -703,11 +722,81 @@ fn import_chat_item(
         .map(|t| t.last_message_at)
         .unwrap_or(0);
     if sent_at > current_last {
-        let snippet: String = body.chars().take(120).collect();
-        dao.touch_thread(thread_id, sent_at, Some(&snippet), 0)?;
+        let snippet_src = body
+            .as_deref()
+            .or(snippet_fallback.as_deref())
+            .unwrap_or("");
+        let snippet: String = snippet_src.chars().take(120).collect();
+        dao.touch_thread(
+            thread_id,
+            sent_at,
+            (!snippet.is_empty()).then_some(snippet.as_str()),
+            0,
+        )?;
     }
 
     Ok(true)
+}
+
+fn extract_backup_attachments(std_msg: &RawProto) -> Vec<AttachmentRow> {
+    let mut out = Vec::new();
+    for file in std_msg.messages(3) {
+        let Some(fp) = file.message(1) else {
+            continue;
+        };
+        let Some(loc) = fp.message(13) else {
+            continue;
+        };
+        let Some(key) = loc.bytes(1).filter(|k| k.len() == 64) else {
+            continue;
+        };
+        let Some(cdn_key) = loc.string(4).filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        let Some(cdn_number) = loc.u64(5).and_then(|n| u32::try_from(n).ok()) else {
+            continue;
+        };
+        let Some(digest) = loc.bytes(11).filter(|d| d.len() == 32) else {
+            continue;
+        };
+        let size = loc.u64(3).unwrap_or(0);
+        let upload_timestamp = loc.u64(6);
+        let content_type = fp
+            .string(4)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let file_name = fp.string(7).filter(|s| !s.trim().is_empty());
+        let voice_note = file.u64(2) == Some(1);
+        let client_uuid = file
+            .bytes(4)
+            .filter(|u| u.len() == 16)
+            .map(ToOwned::to_owned);
+
+        let ptr = AttachmentPointer {
+            content_type: Some(content_type.clone()),
+            key: Some(key.to_vec()),
+            size: u32::try_from(size).ok(),
+            digest: Some(digest.to_vec()),
+            file_name: file_name.clone(),
+            flags: if voice_note { Some(1) } else { None },
+            cdn_number: Some(cdn_number),
+            upload_timestamp,
+            client_uuid,
+            attachment_identifier: Some(attachment_pointer::AttachmentIdentifier::CdnKey(cdn_key)),
+            ..Default::default()
+        };
+        out.push(AttachmentRow {
+            id: 0,
+            message_id: 0,
+            pointer: Some(ptr.encode_to_vec()),
+            content_type,
+            file_name,
+            size: size as i64,
+            voice_note,
+            local_path: None,
+        });
+    }
+    out
 }
 
 fn resolve_outgoing_status(out: &RawProto) -> i32 {

@@ -8,6 +8,7 @@ pub mod calls;
 pub mod directory;
 pub mod engine;
 pub mod history;
+pub mod history_export;
 pub mod linking;
 pub mod platform;
 pub mod prekeys;
@@ -2081,5 +2082,526 @@ mod tests {
                 .with_conn(|c| ChatDao::new(c).has_pending_send_for_unfetched_group())
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn primary_history_export_passes_official_validator_and_imports_roundtrip() {
+        use crate::history::import_archive_bytes;
+        use crate::history_export::export_and_validate_archive;
+        use still_signal::directory::group_id_b64_from_master_key;
+        use still_signal::proto::signalservice::{AttachmentPointer, attachment_pointer};
+        use still_store::chats::{
+            AttachmentRow, MESSAGE_KIND_EVENT, MESSAGE_KIND_NORMAL, MESSAGE_STATUS_DELIVERED,
+            MESSAGE_STATUS_FAILED, MESSAGE_STATUS_READ, MESSAGE_STATUS_SENDING,
+            MESSAGE_STATUS_SENT, MessageRow, RecipientRow, ThreadRow,
+        };
+
+        let src_db = TempDb::new("export_src");
+        let src_store = src_db.open(0x61);
+        let dst_db = TempDb::new("export_dst");
+        let dst_store = dst_db.open(0x62);
+
+        let mut rng = rand::rng();
+        let self_aci = Aci::from_uuid_bytes([0x10; 16]);
+        let self_aci_str = self_aci.service_id_string();
+        let alice_aci = Aci::from_uuid_bytes([0x20; 16]);
+        let alice_aci_str = alice_aci.service_id_string();
+        let bob_aci = Aci::from_uuid_bytes([0x30; 16]);
+        let bob_aci_str = bob_aci.service_id_string();
+        let group_mk = [0x44u8; 32];
+        let group_id = group_id_b64_from_master_key(group_mk);
+        let alice_identity = IdentityKeyPair::generate(&mut rng);
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let base_ts = now_ms - 600_000;
+
+        let photo_ptr = AttachmentPointer {
+            content_type: Some("image/jpeg".into()),
+            key: Some(vec![0xAAu8; 64]),
+            size: Some(4096),
+            digest: Some(vec![0xBBu8; 32]),
+            file_name: Some("sunset.jpg".into()),
+            cdn_number: Some(3),
+            upload_timestamp: Some(base_ts as u64),
+            client_uuid: Some(vec![0xCCu8; 16]),
+            attachment_identifier: Some(attachment_pointer::AttachmentIdentifier::CdnKey(
+                "cdn3_photo_key_123".into(),
+            )),
+            ..Default::default()
+        };
+        let voice_ptr = AttachmentPointer {
+            content_type: Some("audio/aac".into()),
+            key: Some(vec![0xDDu8; 64]),
+            size: Some(2048),
+            digest: Some(vec![0xEEu8; 32]),
+            flags: Some(1),
+            cdn_number: Some(3),
+            upload_timestamp: Some(base_ts as u64),
+            client_uuid: Some(vec![0xFFu8; 16]),
+            attachment_identifier: Some(attachment_pointer::AttachmentIdentifier::CdnKey(
+                "cdn3_voice_key_456".into(),
+            )),
+            ..Default::default()
+        };
+
+        src_store
+            .transaction(|conn| {
+                let acct = AccountDao::new(conn);
+                acct.put_u32(keys::DEVICE_ID, 1)?;
+                acct.put_str(keys::ACI, &self_aci_str)?;
+                acct.put_bytes(keys::PROFILE_KEY, &[0x11u8; 32])?;
+                acct.put_bytes(keys::MEDIA_ROOT_BACKUP_KEY, &[0x22u8; 32])?;
+                acct.put_str(keys::SETTING_READ_RECEIPTS, "true")?;
+
+                let dao = ChatDao::new(conn);
+                let self_rid = dao.insert_recipient(&RecipientRow {
+                    id: 0,
+                    aci: Some(self_aci_str.clone()),
+                    pni: None,
+                    e164: Some("+15550000001".into()),
+                    name: Some("Me Myself".into()),
+                    profile_key: Some(vec![0x11u8; 32]),
+                    profile_name: Some("Me Myself".into()),
+                    profile_fetched_at: base_ts,
+                    expire_timer_version: 1,
+                })?;
+                let alice_rid = dao.insert_recipient(&RecipientRow {
+                    id: 0,
+                    aci: Some(alice_aci_str.clone()),
+                    pni: None,
+                    e164: Some("+15550000002".into()),
+                    name: Some("Alice Smith".into()),
+                    profile_key: Some(vec![0x33u8; 32]),
+                    profile_name: Some("Alice S".into()),
+                    profile_fetched_at: base_ts,
+                    expire_timer_version: 2,
+                })?;
+                let bob_rid = dao.insert_recipient(&RecipientRow {
+                    id: 0,
+                    aci: Some(bob_aci_str.clone()),
+                    pni: None,
+                    // Intentional duplicate E164 with Alice to verify deduplication passes validator.
+                    e164: Some("+15550000002".into()),
+                    name: Some("Bob".into()),
+                    profile_key: None,
+                    profile_name: Some("Bob".into()),
+                    profile_fetched_at: base_ts,
+                    expire_timer_version: 1,
+                })?;
+                // Invalid/orphan recipient with no identifiers must be skipped without error.
+                let _orphan_rid = dao.insert_recipient(&RecipientRow {
+                    id: 0,
+                    aci: None,
+                    pni: None,
+                    e164: None,
+                    name: Some("Nobody".into()),
+                    profile_key: None,
+                    profile_name: None,
+                    profile_fetched_at: 0,
+                    expire_timer_version: 0,
+                })?;
+
+                // Persist valid Curve25519 identity key for Alice.
+                conn.execute(
+                    "INSERT INTO identity (account, address, identityKey, addedAt, trust)
+                     VALUES (0, ?1, ?2, ?3, 0)",
+                    rusqlite::params![
+                        alice_aci_str,
+                        alice_identity.identity_key().serialize().to_vec(),
+                        base_ts,
+                    ],
+                )?;
+
+                // Note to Self thread (pinned).
+                let self_tid = dao.insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: Some(self_rid),
+                    group_id: None,
+                    group_master_key: None,
+                    title: None,
+                    last_message_at: base_ts + 1000,
+                    snippet: Some("Shopping list".into()),
+                    unread: 0,
+                    expire_timer: 0,
+                    group_revision: -1,
+                    can_edit: false,
+                    muted: false,
+                    pinned: true,
+                    blocked: false,
+                    archived: false,
+                })?;
+
+                // 1:1 thread with Alice (pinned, disappearing timer 3600s, muted).
+                let alice_tid = dao.insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: Some(alice_rid),
+                    group_id: None,
+                    group_master_key: None,
+                    title: None,
+                    last_message_at: base_ts + 5000,
+                    snippet: Some("Reply".into()),
+                    unread: 1,
+                    expire_timer: 3600,
+                    group_revision: -1,
+                    can_edit: false,
+                    muted: true,
+                    pinned: true,
+                    blocked: false,
+                    archived: false,
+                })?;
+
+                // Group thread (archived, timer 86400s, 3 members).
+                let group_tid = dao.insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: None,
+                    group_id: Some(group_id.clone()),
+                    group_master_key: Some(group_mk.to_vec()),
+                    title: Some("Kompakt Crew".into()),
+                    last_message_at: base_ts + 9000,
+                    snippet: Some("Voice note".into()),
+                    unread: 0,
+                    expire_timer: 86400,
+                    group_revision: 5,
+                    can_edit: true,
+                    muted: false,
+                    pinned: false,
+                    blocked: false,
+                    archived: true,
+                })?;
+                dao.set_group_members(group_tid, &[self_rid, alice_rid, bob_rid])?;
+
+                // 1. Note to Self message.
+                dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: self_tid,
+                    sender_id: None,
+                    sent_at: base_ts + 1000,
+                    received_at: base_ts + 1000,
+                    body: Some("Shopping list".into()),
+                    attachment_count: 0,
+                    status: MESSAGE_STATUS_SENT,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+
+                // 2. Incoming message from Alice with active future disappearing timer + reactions.
+                let m_alice = dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: alice_tid,
+                    sender_id: Some(alice_rid),
+                    sent_at: base_ts + 2000,
+                    received_at: base_ts + 2000,
+                    body: Some("Hey from Alice".into()),
+                    attachment_count: 0,
+                    status: MESSAGE_STATUS_SENT,
+                    expires_in: 3600,
+                    expire_started_at: Some(now_ms - 10_000),
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+                dao.put_reaction(m_alice, 0, "👍")?;
+                dao.put_reaction(m_alice, alice_rid, "❤️")?;
+
+                // 3. Already-expired message (MUST be skipped so validator accepts archive).
+                dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: alice_tid,
+                    sender_id: Some(alice_rid),
+                    sent_at: base_ts + 2500,
+                    received_at: base_ts + 2500,
+                    body: Some("Already expired".into()),
+                    attachment_count: 0,
+                    status: MESSAGE_STATUS_SENT,
+                    expires_in: 30,
+                    expire_started_at: Some(base_ts + 2500),
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+
+                // 4. Outgoing reply to Alice with quote + photo attachment (READ).
+                let m_photo = dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: alice_tid,
+                    sender_id: None,
+                    sent_at: base_ts + 3000,
+                    received_at: base_ts + 3000,
+                    body: Some("Look at this photo".into()),
+                    attachment_count: 1,
+                    status: MESSAGE_STATUS_READ,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: Some("Hey from Alice".into()),
+                    quote_author_id: Some(alice_rid),
+                    edited: false,
+                    quote_sent_at: Some(base_ts + 2000),
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+                dao.insert_attachment(&AttachmentRow {
+                    id: 0,
+                    message_id: m_photo,
+                    pointer: Some(photo_ptr.encode_to_vec()),
+                    content_type: "image/jpeg".into(),
+                    file_name: Some("sunset.jpg".into()),
+                    size: 4096,
+                    voice_note: false,
+                    local_path: None,
+                })?;
+
+                // 5. Outgoing group message (DELIVERED) with un-uploaded attachment -> Invalid locator.
+                let m_grp_out = dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: group_tid,
+                    sender_id: None,
+                    sent_at: base_ts + 4000,
+                    received_at: base_ts + 4000,
+                    body: Some("Hello team!".into()),
+                    attachment_count: 1,
+                    status: MESSAGE_STATUS_DELIVERED,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+                dao.insert_attachment(&AttachmentRow {
+                    id: 0,
+                    message_id: m_grp_out,
+                    pointer: None,
+                    content_type: "application/pdf".into(),
+                    file_name: Some("old.pdf".into()),
+                    size: 100,
+                    voice_note: false,
+                    local_path: None,
+                })?;
+
+                // 6. Pure voice note in group (must validate as VoiceMessage!).
+                let m_voice = dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: group_tid,
+                    sender_id: Some(bob_rid),
+                    sent_at: base_ts + 5000,
+                    received_at: base_ts + 5000,
+                    body: None,
+                    attachment_count: 1,
+                    status: MESSAGE_STATUS_SENT,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: true,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+                dao.insert_attachment(&AttachmentRow {
+                    id: 0,
+                    message_id: m_voice,
+                    pointer: Some(voice_ptr.encode_to_vec()),
+                    content_type: "audio/aac".into(),
+                    file_name: None,
+                    size: 2048,
+                    voice_note: true,
+                    local_path: None,
+                })?;
+
+                // 7. Voice note WITH text body (must downgrade flag to NONE so VoiceMessage validator passes!).
+                let m_voice_caption = dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: group_tid,
+                    sender_id: None,
+                    sent_at: base_ts + 6000,
+                    received_at: base_ts + 6000,
+                    body: Some("Caption alongside voice".into()),
+                    attachment_count: 1,
+                    status: MESSAGE_STATUS_FAILED,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+                dao.insert_attachment(&AttachmentRow {
+                    id: 0,
+                    message_id: m_voice_caption,
+                    pointer: Some(voice_ptr.encode_to_vec()),
+                    content_type: "audio/aac".into(),
+                    file_name: None,
+                    size: 2048,
+                    voice_note: true,
+                    local_path: None,
+                })?;
+
+                // 8. Non-normal event row (skipped) + sending message (pending status).
+                dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: alice_tid,
+                    sender_id: None,
+                    sent_at: base_ts + 7000,
+                    received_at: base_ts + 7000,
+                    body: Some("Missed call".into()),
+                    attachment_count: 0,
+                    status: MESSAGE_STATUS_SENT,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_EVENT,
+                    revision_at: None,
+                })?;
+                dao.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: alice_tid,
+                    sender_id: None,
+                    sent_at: base_ts + 8000,
+                    received_at: base_ts + 8000,
+                    body: Some("Still pending".into()),
+                    attachment_count: 0,
+                    status: MESSAGE_STATUS_SENDING,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+
+                Ok(())
+            })
+            .unwrap();
+
+        let ephemeral_key = [0x77u8; 32];
+        let work_dir = std::env::temp_dir().join("still_export_test_work");
+        let (temp_archive, stats) = export_and_validate_archive(
+            &src_store,
+            &work_dir,
+            ephemeral_key,
+            |_status| {},
+            || false,
+        )
+        .await
+        .expect("export must pass official libsignal-message-backup DeviceTransfer validator");
+
+        assert_eq!(stats.chats, 3);
+        // 7 valid messages (9 inserted minus 1 already-expired and 1 MESSAGE_KIND_EVENT).
+        assert_eq!(stats.messages, 7);
+        // 3 attachments had valid transit pointers (photo, pure voice, voice+caption); old.pdf had none.
+        assert_eq!(stats.attachments_linked, 3);
+        assert!(stats.archive_bytes >= 64 * 1024);
+
+        let archive_path = temp_archive.path().to_path_buf();
+        let raw_archive = std::fs::read(&archive_path).unwrap();
+        drop(temp_archive);
+        assert!(
+            !archive_path.exists(),
+            "TempArchiveFile RAII guard must remove archive file on drop"
+        );
+
+        // Now import the exported archive into a brand-new secondary DB!
+        let imported = import_archive_bytes(
+            &dst_store,
+            &self_aci_str,
+            ephemeral_key,
+            &raw_archive,
+            &mut |_| {},
+        )
+        .expect("secondary import must succeed");
+        assert_eq!(imported, 7);
+
+        dst_store
+            .with_conn(|conn| {
+                let dao = ChatDao::new(conn);
+                let grp = dao
+                    .thread_by_group(&group_id)?
+                    .expect("group thread imported");
+                assert_eq!(grp.title.as_deref(), Some("Kompakt Crew"));
+                assert!(grp.archived);
+
+                let alice_r = dao
+                    .recipient_by_aci(&alice_aci_str)?
+                    .expect("alice recipient imported");
+                let alice_t = dao
+                    .thread_by_recipient(alice_r.id)?
+                    .expect("alice thread imported");
+                assert!(alice_t.pinned);
+                assert!(alice_t.muted);
+                assert_eq!(alice_t.expire_timer, 3600);
+
+                let alice_msgs = dao.messages(alice_t.id, 50)?;
+                assert_eq!(alice_msgs.len(), 3);
+                // Verify reactions + quote + attachment pointer survived round-trip!
+                let photo_msg = alice_msgs
+                    .iter()
+                    .find(|m| m.body.as_deref() == Some("Look at this photo"))
+                    .expect("photo message imported");
+                assert_eq!(photo_msg.status, MESSAGE_STATUS_READ);
+                assert_eq!(photo_msg.quote_text.as_deref(), Some("Hey from Alice"));
+                assert_eq!(photo_msg.attachment_count, 1);
+
+                let photo_atts = dao.attachments_of(photo_msg.id)?;
+                assert_eq!(photo_atts.len(), 1);
+                assert_eq!(photo_atts[0].content_type, "image/jpeg");
+                assert_eq!(photo_atts[0].file_name.as_deref(), Some("sunset.jpg"));
+                let decoded_ptr =
+                    AttachmentPointer::decode(photo_atts[0].pointer.as_deref().unwrap()).unwrap();
+                assert_eq!(decoded_ptr.cdn_number, Some(3));
+                assert_eq!(
+                    decoded_ptr.attachment_identifier,
+                    Some(attachment_pointer::AttachmentIdentifier::CdnKey(
+                        "cdn3_photo_key_123".into()
+                    ))
+                );
+
+                // Verify pure voice note imported as downloadable voice attachment!
+                let grp_msgs = dao.messages(grp.id, 50)?;
+                assert_eq!(grp_msgs.len(), 3);
+                let voice_msg = grp_msgs
+                    .iter()
+                    .find(|m| m.body.is_none() && m.attachment_count == 1)
+                    .expect("pure voice note imported with attachment");
+                let voice_atts = dao.attachments_of(voice_msg.id)?;
+                assert_eq!(voice_atts.len(), 1);
+                assert!(voice_atts[0].voice_note);
+                assert_eq!(voice_atts[0].content_type, "audio/aac");
+
+                Ok(())
+            })
+            .unwrap();
     }
 }

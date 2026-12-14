@@ -8,7 +8,8 @@
 //! - Registers via `PUT /v1/devices/link` and commits the full account state in one atomic
 //!   SQLite transaction (clearing stale per-device protocol tables while keeping messages).
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, STANDARD_NO_PAD as BASE64_NO_PAD};
@@ -24,14 +25,17 @@ use libsignal_protocol::{
 use prost::Message as _;
 use rand::{Rng as _, RngCore as _};
 use still_signal::SignalError;
+use still_signal::cdn::{
+    TransferArchiveError, TransferArchiveStatus, set_transfer_archive, upload_cdn_file_with_retry,
+};
 use still_signal::cipher::{parse_aci, parse_pni};
 use still_signal::proto::signalservice::{ProvisionEnvelope, ProvisionMessage};
 use still_signal::provisioning::{
-    DeviceAttributes, DeviceCapabilities, KyberPreKeyEntity, RegisterSecondaryRequest,
-    SignedPreKeyEntity, build_link_uri, decrypt_device_name, decrypt_provision_envelope,
-    encrypt_device_name, encrypt_provision_envelope, fetch_linked_devices, fetch_provisioning_code,
-    parse_link_uri, register_secondary_device, remove_linked_device, send_provisioning_message,
-    wait_for_linked_device,
+    DeviceAttributes, DeviceCapabilities, KyberPreKeyEntity, LinkedDeviceRegistration,
+    RegisterSecondaryRequest, SignedPreKeyEntity, build_link_uri, decrypt_device_name,
+    decrypt_provision_envelope, encrypt_device_name, encrypt_provision_envelope,
+    fetch_linked_devices, fetch_provisioning_code, parse_link_uri_info, register_secondary_device,
+    remove_linked_device, send_provisioning_message, wait_for_linked_device,
 };
 use still_signal::transport::SignalTransport;
 use still_store::account::{AccountDao, keys};
@@ -39,6 +43,8 @@ use still_store::{AccountKind, PreKeyDao, StillStore};
 use zeroize::Zeroizing;
 
 use crate::Result;
+use crate::attachments::AttachmentManager;
+use crate::history_export::{export_and_validate_archive, prepare_media_for_export};
 use crate::platform::LinkState;
 
 /// Matches Signal `Medium.MAX_VALUE` (`0xFFFFFF`).
@@ -521,10 +527,33 @@ pub struct LinkedDeviceInfo {
     pub last_seen: i64,
 }
 
+/// Result of inspecting a scanned `sgnl://linkdevice` QR URI before linking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkCodeInfo {
+    pub valid: bool,
+    pub supports_history_transfer: bool,
+}
+
+/// Inspects a scanned QR URI to check whether it is valid and advertises `backup5` history sync.
+pub fn inspect_link_code(qr_text: &str) -> LinkCodeInfo {
+    match parse_link_uri_info(qr_text) {
+        Ok(info) => LinkCodeInfo {
+            valid: true,
+            supports_history_transfer: info.supports_history_transfer,
+        },
+        Err(_) => LinkCodeInfo {
+            valid: false,
+            supports_history_transfer: false,
+        },
+    }
+}
+
 /// Outcome of scanning a `sgnl://linkdevice` QR code from the main device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkDeviceOutcome {
     Linked,
+    /// The secondary device linked successfully, but history transfer did not complete.
+    LinkedWithoutHistory(String),
     BadCode,
     LimitReached,
     NotPrimary,
@@ -536,6 +565,9 @@ const PRIMARY_DEVICE_ID: u32 = 1;
 const DEVICE_LIMIT_STATUS: u16 = 411;
 /// How long the primary waits for the new device to register after the envelope is sent.
 const LINK_WAIT_SECS: u64 = 20;
+const LINK_WITH_TRANSFER_MAX_WAIT_SECS: u64 = 90;
+const LINK_POLL_CHUNK_SECS: u64 = 30;
+const ARCHIVE_UPLOAD_MAX_ATTEMPTS: usize = 5;
 
 /// Fetches all other devices attached to this account and decrypts their names.
 pub async fn list_linked_devices(
@@ -605,6 +637,7 @@ pub async fn unlink_device(
 fn build_primary_provision_message(
     store: &StillStore,
     verification_code: String,
+    ephemeral_backup_key: Option<[u8; 32]>,
 ) -> std::result::Result<ProvisionMessage, LinkDeviceOutcome> {
     let state = store.transaction(|conn| {
         let acct = AccountDao::new(conn);
@@ -710,7 +743,7 @@ fn build_primary_provision_message(
         profile_key: Some(profile_key.to_vec()),
         read_receipts: Some(read_receipts),
         provisioning_version: Some(1),
-        ephemeral_backup_key: None,
+        ephemeral_backup_key: ephemeral_backup_key.map(|k| k.to_vec()),
         account_entropy_pool: Some((*pool).clone()),
         media_root_backup_key: Some(media_root.to_vec()),
         aci_binary: Some(ServiceId::from(aci).raw_uuid().as_bytes().to_vec()),
@@ -719,66 +752,310 @@ fn build_primary_provision_message(
     })
 }
 
-/// Links another device (e.g. Signal Desktop) to this account by sending an encrypted
-/// `ProvisionEnvelope` from this phone as the account's primary device.
-pub async fn link_other_device(
+/// Links another device (e.g. Signal Desktop or another Still device) to this account by sending
+/// an encrypted `ProvisionEnvelope` from this phone as the account's primary device.
+///
+/// When `transfer_history` is true and the scanned QR code advertises `backup5`, this also
+/// re-uploads vaulted media to Signal's transit CDN, exports + validates a `Backup.proto`
+/// Link-and-Sync archive with `libsignal-message-backup`, uploads it to CDN, and notifies the
+/// server via `PUT /v1/devices/transfer_archive`.
+#[allow(clippy::too_many_arguments)]
+pub async fn link_other_device<F, C>(
+    transport: &SignalTransport,
     auth_ws: &ChatConnection,
     store: &StillStore,
+    attachments: &AttachmentManager,
+    work_dir: &Path,
     qr_text: &str,
-) -> LinkDeviceOutcome {
-    let Ok((device_identifier, device_pub_key)) = parse_link_uri(qr_text) else {
+    transfer_history: bool,
+    mut on_status: F,
+    is_cancelled: C,
+) -> LinkDeviceOutcome
+where
+    F: FnMut(Option<&str>),
+    C: Fn() -> bool,
+{
+    let Ok(uri_info) = parse_link_uri_info(qr_text) else {
         return LinkDeviceOutcome::BadCode;
     };
 
     // Validate primary device eligibility before making a network call.
-    if let Err(outcome) = build_primary_provision_message(store, String::new()) {
+    if let Err(outcome) = build_primary_provision_message(store, String::new(), None) {
         return outcome;
     }
+
+    let do_transfer = transfer_history && uri_info.supports_history_transfer;
+    let ephemeral_key = if do_transfer {
+        let mut key = Zeroizing::new([0u8; 32]);
+        rand::rng().fill_bytes(&mut *key);
+        Some(key)
+    } else {
+        None
+    };
+
+    on_status(Some("Linking device…"));
 
     let provisioning = match fetch_provisioning_code(auth_ws).await {
         Ok(code) => code,
         Err(SignalError::HttpStatus { status, .. }) if status == DEVICE_LIMIT_STATUS => {
+            on_status(None);
             return LinkDeviceOutcome::LimitReached;
         }
         Err(SignalError::HttpStatus { status, .. }) => {
+            on_status(None);
             return LinkDeviceOutcome::Failed(format!("code {status}"));
         }
-        Err(_) => return LinkDeviceOutcome::Failed("network".into()),
+        Err(_) => {
+            on_status(None);
+            return LinkDeviceOutcome::Failed("network".into());
+        }
     };
 
-    let msg = match build_primary_provision_message(store, provisioning.code) {
+    let msg = match build_primary_provision_message(
+        store,
+        provisioning.code,
+        ephemeral_key.as_deref().copied(),
+    ) {
         Ok(m) => m,
-        Err(outcome) => return outcome,
+        Err(outcome) => {
+            on_status(None);
+            return outcome;
+        }
     };
 
-    let envelope = match encrypt_provision_envelope(&device_pub_key, &msg) {
+    let envelope = match encrypt_provision_envelope(&uri_info.public_key, &msg) {
         Ok(env) => env,
-        Err(_) => return LinkDeviceOutcome::BadCode,
+        Err(_) => {
+            on_status(None);
+            return LinkDeviceOutcome::BadCode;
+        }
     };
 
-    match send_provisioning_message(auth_ws, &device_identifier, &envelope).await {
-        Ok(()) => {
-            // The message is only half of it: the new device still has to register. Waiting
-            // here means the device list is already up to date when the screen returns.
-            if let Some(token) = provisioning.token_identifier.as_deref() {
-                match wait_for_linked_device(auth_ws, token, LINK_WAIT_SECS).await {
-                    Ok(true) => log::info!("New device finished linking"),
-                    Ok(false) => {
-                        log::info!("New device did not finish linking before the wait ended")
-                    }
-                    Err(e) => log::warn!("Waiting for the new device failed: {e}"),
-                }
+    if let Err(e) = send_provisioning_message(auth_ws, &uri_info.device_identifier, &envelope).await
+    {
+        on_status(None);
+        return match e {
+            SignalError::HttpStatus { status, .. } if status == DEVICE_LIMIT_STATUS => {
+                LinkDeviceOutcome::LimitReached
             }
-            LinkDeviceOutcome::Linked
-        }
-        Err(SignalError::HttpStatus { status, .. }) if status == DEVICE_LIMIT_STATUS => {
-            LinkDeviceOutcome::LimitReached
-        }
-        Err(SignalError::HttpStatus { status, .. }) => {
-            LinkDeviceOutcome::Failed(format!("code {status}"))
-        }
-        Err(_) => LinkDeviceOutcome::Failed("network".into()),
+            SignalError::HttpStatus { status, .. } => {
+                LinkDeviceOutcome::Failed(format!("code {status}"))
+            }
+            _ => LinkDeviceOutcome::Failed("network".into()),
+        };
     }
+
+    // Wait for the newly linked device to register (`PUT /v1/devices/link`) so we have its
+    // `(id, registrationId)` for `PUT /v1/devices/transfer_archive` (and up-to-date device list).
+    let max_wait = if do_transfer {
+        LINK_WITH_TRANSFER_MAX_WAIT_SECS
+    } else {
+        LINK_WAIT_SECS
+    };
+    on_status(Some("Waiting for device…"));
+    let linked_reg = match provisioning.token_identifier.as_deref() {
+        Some(token) => poll_for_linked_device(auth_ws, token, max_wait, &is_cancelled).await,
+        None => None,
+    };
+
+    let Some(ephemeral_key) = ephemeral_key else {
+        on_status(None);
+        return LinkDeviceOutcome::Linked;
+    };
+
+    let Some(reg) = linked_reg else {
+        on_status(None);
+        let reason = if is_cancelled() {
+            "cancelled".to_owned()
+        } else {
+            "timed out waiting for device".to_owned()
+        };
+        return LinkDeviceOutcome::LinkedWithoutHistory(reason);
+    };
+
+    log::info!(
+        "New device {} finished linking; starting history export",
+        reg.id
+    );
+
+    let transfer_result = run_history_export_and_upload(
+        transport,
+        auth_ws,
+        store,
+        attachments,
+        work_dir,
+        *ephemeral_key,
+        reg,
+        &mut on_status,
+        &is_cancelled,
+    )
+    .await;
+
+    on_status(None);
+    match transfer_result {
+        Ok(()) => LinkDeviceOutcome::Linked,
+        Err(reason) => {
+            log::warn!("Primary history transfer did not complete: {reason}");
+            let _ = set_transfer_archive(
+                auth_ws,
+                reg.id,
+                reg.registration_id,
+                TransferArchiveStatus::Error {
+                    error: TransferArchiveError::ContinueWithoutUpload,
+                },
+            )
+            .await;
+            LinkDeviceOutcome::LinkedWithoutHistory(reason)
+        }
+    }
+}
+
+async fn poll_for_linked_device<C>(
+    auth_ws: &ChatConnection,
+    token: &str,
+    max_wait_secs: u64,
+    is_cancelled: &C,
+) -> Option<LinkedDeviceRegistration>
+where
+    C: Fn() -> bool,
+{
+    let deadline = std::time::Instant::now() + Duration::from_secs(max_wait_secs);
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            log::info!("New device did not finish linking before the wait ended");
+            return None;
+        }
+        let remaining_secs = (deadline - now).as_secs().clamp(1, LINK_POLL_CHUNK_SECS);
+        match wait_for_linked_device(auth_ws, token, remaining_secs).await {
+            Ok(Some(reg)) => {
+                log::info!("New device {} finished linking", reg.id);
+                return Some(reg);
+            }
+            Ok(None) => continue,
+            Err(SignalError::RateLimited(wait)) => {
+                tokio::time::sleep(wait.min(Duration::from_secs(10))).await;
+            }
+            Err(SignalError::HttpStatus { status: 400, .. }) => {
+                log::warn!("wait_for_linked_device rejected with HTTP 400");
+                return None;
+            }
+            Err(e) => {
+                log::warn!("Waiting for the new device failed: {e}");
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_history_export_and_upload<F, C>(
+    transport: &SignalTransport,
+    auth_ws: &ChatConnection,
+    store: &StillStore,
+    attachments: &AttachmentManager,
+    work_dir: &Path,
+    ephemeral_key: [u8; 32],
+    reg: LinkedDeviceRegistration,
+    on_status: &mut F,
+    is_cancelled: &C,
+) -> std::result::Result<(), String>
+where
+    F: FnMut(Option<&str>),
+    C: Fn() -> bool,
+{
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+
+    let uploaded_media = prepare_media_for_export(
+        store,
+        transport,
+        auth_ws,
+        attachments,
+        |label| on_status(Some(label)),
+        is_cancelled,
+    )
+    .await
+    .map_err(|e| {
+        if is_cancelled() {
+            "cancelled".to_owned()
+        } else {
+            format!("media upload: {e}")
+        }
+    })?;
+    if uploaded_media > 0 {
+        log::info!("Uploaded {uploaded_media} media attachment(s) for history transfer");
+    }
+
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+
+    let (temp_archive, stats) = export_and_validate_archive(
+        store,
+        work_dir,
+        ephemeral_key,
+        |label| on_status(Some(label)),
+        is_cancelled,
+    )
+    .await
+    .map_err(|e| {
+        if is_cancelled() {
+            "cancelled".to_owned()
+        } else {
+            format!("export/validation: {e}")
+        }
+    })?;
+
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+
+    on_status(Some("Uploading history…"));
+    let uploaded = upload_cdn_file_with_retry(
+        transport,
+        auth_ws,
+        temp_archive.path(),
+        ARCHIVE_UPLOAD_MAX_ATTEMPTS,
+        is_cancelled,
+    )
+    .await
+    .map_err(|e| {
+        if is_cancelled() {
+            "cancelled".to_owned()
+        } else {
+            format!("archive upload: {e}")
+        }
+    })?;
+
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+
+    set_transfer_archive(
+        auth_ws,
+        reg.id,
+        reg.registration_id,
+        TransferArchiveStatus::Cdn {
+            cdn: uploaded.cdn_number,
+            key: uploaded.cdn_key,
+        },
+    )
+    .await
+    .map_err(|e| format!("notify server: {e}"))?;
+
+    log::info!(
+        "Delivered Link-and-Sync archive to device {}: {} messages, {} attachments ({} KiB)",
+        reg.id,
+        stats.messages,
+        stats.attachments_linked,
+        stats.archive_bytes / 1024
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -822,11 +1099,16 @@ mod tests {
             })
             .unwrap();
 
-        let msg1 = build_primary_provision_message(&store, "654321".into()).unwrap();
+        let eph_key = [0x44u8; 32];
+        let msg1 = build_primary_provision_message(&store, "654321".into(), Some(eph_key)).unwrap();
         let env = encrypt_provision_envelope(secondary.public_key(), &msg1).unwrap();
         let decoded = decrypt_provision_envelope(&secondary, &env).unwrap();
 
         assert_eq!(decoded.provisioning_code.as_deref(), Some("654321"));
+        assert_eq!(
+            decoded.ephemeral_backup_key.as_deref(),
+            Some(eph_key.as_slice())
+        );
         assert_eq!(
             decoded.aci.as_deref(),
             Some("11111111-2222-3333-4444-555555555555")
@@ -842,18 +1124,19 @@ mod tests {
         assert_eq!(first_media_key.len(), 32);
 
         // Calling a second time must reuse the persisted media_root_backup_key.
-        let msg2 = build_primary_provision_message(&store, "999999".into()).unwrap();
+        let msg2 = build_primary_provision_message(&store, "999999".into(), None).unwrap();
         assert_eq!(
             msg2.media_root_backup_key.as_deref(),
             Some(first_media_key.as_slice())
         );
+        assert!(msg2.ephemeral_backup_key.is_none());
 
         // Linked device (device_id != 1) must be rejected as NotPrimary.
         store
             .with_conn(|conn| AccountDao::new(conn).put_u32(keys::DEVICE_ID, 2))
             .unwrap();
         assert_eq!(
-            build_primary_provision_message(&store, "111111".into()),
+            build_primary_provision_message(&store, "111111".into(), None),
             Err(LinkDeviceOutcome::NotPrimary)
         );
 

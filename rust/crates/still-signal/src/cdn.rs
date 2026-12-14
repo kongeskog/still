@@ -1,13 +1,14 @@
 //! Signal CDN attachment encryption/decryption (`AttachmentCipher` + `PaddingInputStream`),
 //! pinned HTTPS CDN download/upload (CDN0/2/3), and link-and-sync history transfer archive endpoints.
 
+use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use libsignal_net::chat::ChatConnection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use signal_crypto::{aes_256_cbc_decrypt, aes_256_cbc_encrypt};
 use subtle::ConstantTimeEq as _;
@@ -353,7 +354,121 @@ fn path_from_location(location: &str) -> String {
     format!("/{location}")
 }
 
+/// Uploads an encrypted archive file from disk to Signal's CDN with up to `max_attempts`
+/// retries (fetching a fresh upload form per attempt so stale CDN keys never trigger 409).
+pub async fn upload_cdn_file_with_retry<F>(
+    transport: &SignalTransport,
+    auth_ws: &ChatConnection,
+    path: &Path,
+    max_attempts: usize,
+    is_cancelled: F,
+) -> Result<UploadedCdnObject>
+where
+    F: Fn() -> bool,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err: Option<SignalError> = None;
+    for attempt in 0..attempts {
+        if is_cancelled() {
+            return Err(SignalError::Transport("cancelled".into()));
+        }
+        let raw = std::fs::read(path)
+            .map_err(|e| SignalError::Transport(format!("read upload file: {e}")))?;
+        match upload_cdn_object(transport, auth_ws, Bytes::from(raw)).await {
+            Ok(uploaded) => return Ok(uploaded),
+            Err(SignalError::RateLimited(wait)) => {
+                log::warn!(
+                    "CDN archive upload rate-limited (attempt {}/{}); waiting {}s",
+                    attempt + 1,
+                    attempts,
+                    wait.as_secs()
+                );
+                last_err = Some(SignalError::RateLimited(wait));
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "CDN archive upload attempt {}/{} failed: {e}",
+                    attempt + 1,
+                    attempts
+                );
+                last_err = Some(e);
+                if attempt + 1 < attempts {
+                    let backoff = Duration::from_secs(2u64.saturating_pow(attempt as u32).min(15));
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SignalError::Transport("archive upload failed".into())))
+}
+
 // --- Link & Sync history transfer archive endpoints ---
+
+/// Error reported to a newly linked secondary device when the primary cannot finish exporting
+/// or uploading the Link-and-Sync archive (`RemoteAttachmentError.ErrorType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TransferArchiveError {
+    RelinkRequested,
+    ContinueWithoutUpload,
+}
+
+/// Payload for `PUT /v1/devices/transfer_archive` (`TransferArchiveResult` deduced JSON union).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum TransferArchiveStatus {
+    Cdn { cdn: u32, key: String },
+    Error { error: TransferArchiveError },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransferArchiveUploadedRequest {
+    destination_device_id: u8,
+    destination_device_registration_id: u32,
+    transfer_archive: TransferArchiveStatus,
+}
+
+/// Notifies Signal that a Link-and-Sync transfer archive has been uploaded (or failed/cancelled)
+/// for a newly linked device (`PUT /v1/devices/transfer_archive`).
+pub async fn set_transfer_archive(
+    auth_ws: &ChatConnection,
+    destination_device_id: u8,
+    destination_device_registration_id: u32,
+    transfer_archive: TransferArchiveStatus,
+) -> Result<()> {
+    let body = TransferArchiveUploadedRequest {
+        destination_device_id,
+        destination_device_registration_id,
+        transfer_archive,
+    };
+    let json = serde_json::to_vec(&body)
+        .map_err(|e| SignalError::Transport(format!("serialize transfer_archive: {e}")))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let reply = SignalTransport::ws_request(
+        auth_ws,
+        Method::PUT,
+        "/v1/devices/transfer_archive",
+        headers,
+        Some(Bytes::from(json)),
+        Duration::from_secs(30),
+    )
+    .await?;
+    if reply.status == http::StatusCode::TOO_MANY_REQUESTS {
+        return Err(SignalError::RateLimited(retry_after_from_headers(
+            &reply.headers,
+        )));
+    }
+    reply.ensure_success("/v1/devices/transfer_archive")?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TransferArchiveResponse {
@@ -421,6 +536,49 @@ mod tests {
         assert_eq!(
             CdnRemoteId::StringKey("abc+def/123=".into()).path(),
             "/attachments/abc%2Bdef%2F123%3D"
+        );
+    }
+
+    #[test]
+    fn transfer_archive_request_json_matches_signal_server_schema() {
+        let ok_req = TransferArchiveUploadedRequest {
+            destination_device_id: 2,
+            destination_device_registration_id: 12345,
+            transfer_archive: TransferArchiveStatus::Cdn {
+                cdn: 3,
+                key: "abc_123-XYZ".into(),
+            },
+        };
+        let ok_val: serde_json::Value = serde_json::to_value(&ok_req).unwrap();
+        assert_eq!(
+            ok_val,
+            serde_json::json!({
+                "destinationDeviceId": 2,
+                "destinationDeviceRegistrationId": 12345,
+                "transferArchive": {
+                    "cdn": 3,
+                    "key": "abc_123-XYZ"
+                }
+            })
+        );
+
+        let err_req = TransferArchiveUploadedRequest {
+            destination_device_id: 2,
+            destination_device_registration_id: 12345,
+            transfer_archive: TransferArchiveStatus::Error {
+                error: TransferArchiveError::ContinueWithoutUpload,
+            },
+        };
+        let err_val: serde_json::Value = serde_json::to_value(&err_req).unwrap();
+        assert_eq!(
+            err_val,
+            serde_json::json!({
+                "destinationDeviceId": 2,
+                "destinationDeviceRegistrationId": 12345,
+                "transferArchive": {
+                    "error": "CONTINUE_WITHOUT_UPLOAD"
+                }
+            })
         );
     }
 }

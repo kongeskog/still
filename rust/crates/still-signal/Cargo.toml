@@ -8,6 +8,7 @@ license.workspace = true
 prost-build.workspace = true
 
 [dependencies]
+aes.workspace = true
 attest.workspace = true
 base64.workspace = true
 boring.workspace = true
@@ -23,6 +24,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 libsignal-account-keys.workspace = true
 libsignal-core.workspace = true
+libsignal-message-backup.workspace = true
 libsignal-net.workspace = true
 libsignal-net-chat.workspace = true
 libsignal-protocol.workspace = true

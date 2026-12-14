@@ -67,6 +67,7 @@ import com.kongeskog.still.bridge.CallPhase
 import com.kongeskog.still.bridge.CallRingtones
 import com.kongeskog.still.ui.RingtoneOption
 import com.kongeskog.still.ui.ConfirmScreen
+import com.kongeskog.still.ui.LinkConfirmScreen
 import com.kongeskog.still.ui.NewGroupScreen
 import com.kongeskog.still.ui.MemberScreen
 import com.kongeskog.still.ui.SafetyNumberScreen
@@ -492,6 +493,20 @@ class MainActivity : ComponentActivity() {
             Nav.Threads -> {
                 val connection by client.connection.collectAsState()
                 val history by client.history.collectAsState()
+                // Hold transient reconnect states for 3s so brief wakes/network switches don't flash on E-Ink.
+                var shownConnection by remember {
+                    mutableStateOf(connection.takeUnless { it == "Connected" || it == "Connecting…" || it == "Not connected" })
+                }
+                LaunchedEffect(connection) {
+                    when (connection) {
+                        "Connected" -> shownConnection = null
+                        "Connecting…", "Not connected" -> {
+                            if (shownConnection == null) delay(3_000)
+                            shownConnection = connection
+                        }
+                        else -> shownConnection = connection
+                    }
+                }
                 val threadItems = remember(threads) {
                     threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
                 }
@@ -499,11 +514,12 @@ class MainActivity : ComponentActivity() {
                     archived = archived, onArchived = { push(Nav.Archived) },
                     threads = threadItems,
                     // A connection problem matters most, then a running import, then a build that is getting old.
-                    status = connection.takeIf { it != "Connected" }?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
+                    status = shownConnection?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
                     onOpen = { push(Nav.Chat(it)) },
                     onNew = { push(Nav.Contacts) },
                     onSettings = { push(Nav.Settings(SettingsPage.Main)) },
                     onSearch = { push(Nav.Search) },
+                    onStatusClick = if (shownConnection == "Signed out by Signal. Link again.") ({ push(Nav.Relink) }) else null,
                 )
             }
             is Nav.Chat -> Conversation(
@@ -660,35 +676,60 @@ class MainActivity : ComponentActivity() {
                 },
             )
             is Nav.LinkConfirm -> {
+                val codeInfo = remember(top.code) { client.inspectLinkCode(top.code) }
+                var transferHistory by remember(top.code) { mutableStateOf(codeInfo.supportsHistoryTransfer) }
                 var busy by remember { mutableStateOf(false) }
                 var error by remember { mutableStateOf<String?>(null) }
-                ConfirmScreen(
-                    getString(R.string.app_link_device), getString(R.string.app_link_warning), getString(R.string.app_link),
-                    busy, error, onBack = pop,
-                ) {
-                    val code = top.code
-                    busy = true
-                    scope.launch {
-                        val outcome = client.linkDevice(code)
-                        busy = false
-                        if (outcome == LinkDeviceResult.Linked) {
-                            linkOutcome = getString(R.string.app_device_linked)
-                            devicesVersion++
-                            pop()
-                        } else {
-                            error = when (outcome) {
-                                LinkDeviceResult.BadCode -> getString(R.string.app_not_a_link_code)
-                                LinkDeviceResult.LimitReached -> getString(R.string.app_no_room_for_another_device)
-                                LinkDeviceResult.NotPrimary -> getString(R.string.app_only_main_device_can_link)
-                                LinkDeviceResult.NotConnected -> getString(R.string.app_not_connected)
-                                is LinkDeviceResult.Failed ->
+                val transferStatus by client.linkTransferStatus.collectAsState()
+                LinkConfirmScreen(
+                    title = getString(R.string.app_link_device),
+                    line = getString(R.string.app_link_warning),
+                    action = getString(R.string.app_link),
+                    supportsHistoryTransfer = codeInfo.supportsHistoryTransfer,
+                    transferHistory = transferHistory,
+                    onTransferHistoryChange = { transferHistory = it },
+                    busy = busy,
+                    status = transferStatus,
+                    error = error,
+                    onBack = pop,
+                    onCancel = { client.cancelLinkDevice() },
+                    onConfirm = {
+                        val code = top.code
+                        val shouldTransfer = codeInfo.supportsHistoryTransfer && transferHistory
+                        busy = true
+                        error = null
+                        scope.launch {
+                            val outcome = client.linkDevice(code, transferHistory = shouldTransfer)
+                            busy = false
+                            when (outcome) {
+                                LinkDeviceResult.Linked -> {
+                                    linkOutcome = getString(
+                                        if (shouldTransfer) R.string.app_device_linked_with_history
+                                        else R.string.app_device_linked
+                                    )
+                                    devicesVersion++
+                                    pop()
+                                }
+                                is LinkDeviceResult.LinkedWithoutHistory -> {
+                                    linkOutcome = if (outcome.reason == "cancelled") {
+                                        getString(R.string.app_device_linked_history_cancelled)
+                                    } else {
+                                        getString(R.string.app_device_linked_without_history, outcome.reason)
+                                    }
+                                    devicesVersion++
+                                    pop()
+                                }
+                                LinkDeviceResult.BadCode -> error = getString(R.string.app_not_a_link_code)
+                                LinkDeviceResult.LimitReached -> error = getString(R.string.app_no_room_for_another_device)
+                                LinkDeviceResult.NotPrimary -> error = getString(R.string.app_only_main_device_can_link)
+                                LinkDeviceResult.NotConnected -> error = getString(R.string.app_not_connected)
+                                is LinkDeviceResult.Failed -> error =
                                     if (outcome.reason.isBlank()) getString(R.string.app_linking_failed)
                                     else getString(R.string.app_linking_failed_reason, outcome.reason)
-                                LinkDeviceResult.Linked -> ""
                             }
                         }
-                    }
-                }
+                    },
+                )
             }
         }
             }
