@@ -1191,6 +1191,14 @@ impl StillEngine {
         Ok(())
     }
 
+    /// Marks a conversation unread on this phone; nothing is sent.
+    pub fn mark_unread(&self, thread_id: i64) -> Result<()> {
+        self.store
+            .with_conn(|c| ChatDao::new(c).mark_thread_unread(thread_id))?;
+        self.events.on_data_changed();
+        Ok(())
+    }
+
     pub fn react(&self, message_id: i64, emoji: &str) {
         let Some(sess) = self.running_session() else {
             return;

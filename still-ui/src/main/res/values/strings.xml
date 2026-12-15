@@ -191,4 +191,10 @@
     <string name="no_calls_yet">No call links yet. Create a link above or tap the call button to call a contact.</string>
     <string name="group_label">Group</string>
     <string name="search_call_links">Search call links</string>
+    <string name="mark_read">Mark as read</string>
+    <string name="mark_unread">Mark as unread</string>
+    <string name="pin_chat">Pin</string>
+    <string name="unpin_chat">Unpin</string>
+    <string name="unarchive">Unarchive</string>
+    <string name="delete">Delete</string>
 </resources>

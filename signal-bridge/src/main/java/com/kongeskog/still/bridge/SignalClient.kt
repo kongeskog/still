@@ -737,6 +737,11 @@ class SignalClient private constructor(private val context: Context) {
         Notifier.cancel(context, threadId)
     }
 
+    /** Shows a conversation as unread on this phone until it is opened, as Signal's "Mark unread" does. */
+    fun markUnread(threadId: Long) {
+        scope.launch(Dispatchers.IO) { core().markUnread(threadId) }
+    }
+
     fun react(messageId: Long, emoji: String) {
         scope.launch(Dispatchers.IO) { core().react(messageId, emoji) }
     }

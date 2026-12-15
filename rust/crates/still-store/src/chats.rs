@@ -406,7 +406,9 @@ impl<'a> ChatDao<'a> {
             "UPDATE thread
              SET lastMessageAt = CASE WHEN ?1 >= lastMessageAt THEN ?1 ELSE lastMessageAt END,
                  snippet = CASE WHEN ?1 >= lastMessageAt THEN ?2 ELSE snippet END,
-                 unread = unread + ?3,
+                 unread = CASE WHEN ?3 > 0
+                     THEN (SELECT COUNT(*) FROM message WHERE threadId = ?4 AND unread = 1)
+                     ELSE unread END,
                  archived = CASE WHEN ?3 > 0 THEN 0 ELSE archived END
              WHERE id = ?4",
             params![at, snippet, unread_delta, id],
@@ -854,6 +856,17 @@ impl<'a> ChatDao<'a> {
             [thread_id],
             |r| r.get(0),
         )?)
+    }
+
+    /// Shows a conversation as unread without touching its messages, as Signal's "Mark unread"
+    /// does: it counts as one until it is opened or a message arrives. One with unread messages
+    /// stays as it is.
+    pub fn mark_thread_unread(&self, thread_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread SET unread = 1 WHERE id = ?1 AND unread = 0",
+            [thread_id],
+        )?;
+        Ok(())
     }
 
     pub fn set_thread_unread(&self, thread_id: i64, unread: i32) -> Result<()> {
