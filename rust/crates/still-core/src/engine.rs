@@ -22,7 +22,7 @@ use still_signal::transport::SignalTransport;
 use still_store::account::{AccountDao, keys};
 use still_store::call_links::CallLinkDao;
 pub use still_store::call_links::CallLinkRow;
-use still_store::chats::{AttachmentRow, ChatDao, ThreadListRow};
+use still_store::chats::{AttachmentRow, ChatDao, Flag, ThreadListRow};
 use still_store::{
     AccountKind, DB_KEY_LEN, StillStore, is_plaintext_sqlite, migrate_plaintext_to_encrypted,
 };
@@ -1170,10 +1170,15 @@ impl StillEngine {
     }
 
     pub fn mark_read(&self, thread_id: i64) -> Result<()> {
-        let unread = self
-            .store
-            .transaction(|conn| ChatDao::new(conn).mark_thread_read(thread_id, now_millis()))?;
+        let (unread, was_marked) = self.store.transaction(|conn| {
+            let dao = ChatDao::new(conn);
+            let was_marked = dao.is_marked_unread(thread_id)?;
+            Ok((dao.mark_thread_read(thread_id, now_millis())?, was_marked))
+        })?;
         self.events.on_data_changed();
+        if was_marked {
+            self.sync_storage_soon();
+        }
         if !unread.is_empty()
             && let Some(sess) = self.running_session()
         {
@@ -1191,12 +1196,31 @@ impl StillEngine {
         Ok(())
     }
 
-    /// Marks a conversation unread on this phone; nothing is sent.
+    /// Marks a conversation unread, as Signal's "Mark unread" does, here and in the account.
     pub fn mark_unread(&self, thread_id: i64) -> Result<()> {
-        self.store
-            .with_conn(|c| ChatDao::new(c).mark_thread_unread(thread_id))?;
+        let marked = self
+            .store
+            .transaction(|c| ChatDao::new(c).mark_thread_unread(thread_id))?;
         self.events.on_data_changed();
+        if marked {
+            self.sync_storage_soon();
+        }
         Ok(())
+    }
+
+    /// Writes pins and marks changed here to the account, now or once connected.
+    fn sync_storage_soon(&self) {
+        // Without a connection, the refresh after connecting passes it on.
+        if let Some(sess) = self.running_session() {
+            sess.directory.retry_pins_now();
+            let events = Arc::clone(&self.events);
+            self.runtime.spawn(async move {
+                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                    sess.directory.refresh(&sess.send_queue, &auth_ws).await;
+                    events.on_data_changed();
+                }
+            });
+        }
     }
 
     pub fn react(&self, message_id: i64, emoji: &str) {
@@ -1313,6 +1337,7 @@ impl StillEngine {
     pub fn clear_conversation(&self, thread_id: i64) -> Result<()> {
         self.processor_or_adhoc()?.clear_conversation(thread_id)?;
         self.events.on_data_changed();
+        self.sync_storage_soon();
         Ok(())
     }
 
@@ -1330,18 +1355,7 @@ impl StillEngine {
             dao.add_pending_pin(thread_id, pinned)
         })?;
         self.events.on_data_changed();
-
-        // Without a connection, the refresh after connecting passes it on.
-        if let Some(sess) = self.running_session() {
-            sess.directory.retry_pins_now();
-            let events = Arc::clone(&self.events);
-            self.runtime.spawn(async move {
-                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                    sess.directory.refresh(&sess.send_queue, &auth_ws).await;
-                    events.on_data_changed();
-                }
-            });
-        }
+        self.sync_storage_soon();
         Ok(())
     }
 
@@ -1352,10 +1366,21 @@ impl StillEngine {
         Ok(())
     }
 
+    /// Archives a conversation or takes it out, here and in the account. As in Signal, an
+    /// archived conversation is no longer pinned.
     pub fn set_archived(&self, thread_id: i64, archived: bool) -> Result<()> {
-        self.store
-            .with_conn(|c| ChatDao::new(c).set_archived(thread_id, archived))?;
+        self.store.transaction(|c| {
+            let dao = ChatDao::new(c);
+            dao.set_archived(thread_id, archived)?;
+            dao.add_pending_flag(thread_id, Flag::Archived, archived)?;
+            if archived && dao.thread(thread_id)?.is_some_and(|t| t.pinned) {
+                dao.set_pinned(thread_id, false)?;
+                dao.add_pending_pin(thread_id, false)?;
+            }
+            Ok(())
+        })?;
         self.events.on_data_changed();
+        self.sync_storage_soon();
         Ok(())
     }
 
@@ -2347,10 +2372,20 @@ impl EventSink for EngineBridgeSink {
             if sess.attachments.fetch_new().await.unwrap_or(0) > 0 {
                 events.on_data_changed();
             }
-            let has_unfetched_groups = store
-                .with_conn(|c| Ok(!ChatDao::new(c).groups_never_fetched()?.is_empty()))
-                .unwrap_or(false);
-            if has_unfetched_groups
+            // A message also ends "marked unread", which the account has to learn.
+            let (has_unfetched_groups, has_pending_marks) = store
+                .with_conn(|c| {
+                    let dao = ChatDao::new(c);
+                    Ok((
+                        !dao.groups_never_fetched()?.is_empty(),
+                        !dao.pending_flags()?.is_empty(),
+                    ))
+                })
+                .unwrap_or((false, false));
+            if has_pending_marks {
+                sess.directory.retry_pins_now();
+            }
+            if (has_unfetched_groups || has_pending_marks)
                 && let Some(auth_ws) = sess.receive_loop.active_connection().await
             {
                 sess.directory.refresh(&sess.send_queue, &auth_ws).await;

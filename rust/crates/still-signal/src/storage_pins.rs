@@ -1,9 +1,10 @@
-//! Pinning and unpinning conversations in Signal's Storage Service.
+//! Pinning, archiving and marking conversations unread in Signal's Storage Service.
 //!
 //! The order of steps and the checks before a write follow Molly and Signal-Android
-//! (`StorageSyncJob`, `StorageSyncValidations`). Those clients rebuild the whole account record
-//! from their own settings. Still does not know most of these settings, so it replaces nothing
-//! but the list of pins and copies every other byte of the record and of the manifest.
+//! (`StorageSyncJob`, `StorageSyncValidations`). Those clients rebuild whole records from their
+//! own settings. Still does not know most of these settings, so it replaces nothing but the list
+//! of pins in the account record and the archived and unread marks of a contact, a group or
+//! Note to Self, and copies every other byte of each record and of the manifest.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -23,22 +24,34 @@ use crate::proto::signalservice::account_record::{
     pinned_conversation::{Contact, Identifier},
 };
 use crate::proto::signalservice::{
-    AccountRecord, ManifestRecord, ReadOperation, StorageItem, StorageItems, StorageManifest,
-    StorageRecord, WriteOperation, manifest_record, storage_record,
+    AccountRecord, ContactRecord, GroupV2Record, ManifestRecord, ReadOperation, StorageItem,
+    StorageItems, StorageManifest, StorageRecord, WriteOperation, manifest_record, storage_record,
 };
 use crate::transport::SignalTransport;
 use crate::{Result, SignalError};
 
 const MAX_ATTEMPTS: usize = 3;
 const RAW_ID_LEN: usize = 16;
+/// Records asked for in one read, as Signal-Android does.
+const READ_BATCH: usize = 1000;
 
 // Field numbers in `StorageService.proto`.
 const MANIFEST_VERSION: u32 = 1;
 const MANIFEST_IDENTIFIERS: u32 = 2;
 const MANIFEST_SOURCE_DEVICE: u32 = 3;
+const RECORD_CONTACT: u32 = 1;
+const RECORD_GROUP_V2: u32 = 3;
 const RECORD_ACCOUNT: u32 = 4;
 const ACCOUNT_PINS: u32 = 14;
+const ACCOUNT_NOTE_TO_SELF_ARCHIVED: u32 = 5;
+const ACCOUNT_NOTE_TO_SELF_MARKED_UNREAD: u32 = 10;
+const CONTACT_ARCHIVED: u32 = 11;
+const CONTACT_MARKED_UNREAD: u32 = 12;
+const GROUP_ARCHIVED: u32 = 4;
+const GROUP_MARKED_UNREAD: u32 = 5;
 
+const TYPE_CONTACT: i32 = manifest_record::identifier::Type::Contact as i32;
+const TYPE_GROUP_V2: i32 = manifest_record::identifier::Type::Groupv2 as i32;
 const TYPE_ACCOUNT: i32 = manifest_record::identifier::Type::Account as i32;
 
 /// A conversation as the Storage Service names it.
@@ -54,9 +67,25 @@ pub struct PinChange {
     pub pinned: bool,
 }
 
+/// Whose archived and unread marks a [`FlagChange`] sets. Note to Self keeps them in the account
+/// record; everyone else in their contact or group record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlagTarget {
+    NoteToSelf,
+    Conversation(PinTarget),
+}
+
+/// New archived and unread marks for one conversation; `None` leaves a mark as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagChange {
+    pub target: FlagTarget,
+    pub archived: Option<bool>,
+    pub marked_unread: Option<bool>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinOutcome {
-    /// The account already has these pins.
+    /// The account already has these pins and marks.
     Unchanged,
     /// The account moved from version `previous` to `version`.
     Written { previous: u64, version: u64 },
@@ -149,6 +178,19 @@ pub async fn change_pins(
     device_id: u32,
     changes: &[PinChange],
 ) -> Result<PinOutcome> {
+    change_storage(remote, storage_key, device_id, changes, &[]).await
+}
+
+/// Applies pin changes and archived or unread marks in one write. Whatever else is in the
+/// records stays as it is, and nothing is written if the account already matches. A contact or
+/// group without a record of its own is left out, as Still does not make records.
+pub async fn change_storage(
+    remote: &impl StorageRemote,
+    storage_key: &StorageKey,
+    device_id: u32,
+    pins: &[PinChange],
+    flags: &[FlagChange],
+) -> Result<PinOutcome> {
     for _ in 0..MAX_ATTEMPTS {
         // Read afresh each time: a conflict means that another device wrote in between.
         let wire = remote
@@ -167,33 +209,122 @@ pub async fn change_pins(
         if decoded.record_ikm.is_empty() {
             return Err(SignalError::Config("storage manifest without record key"));
         }
+        let ikm = decoded.record_ikm.as_slice();
         let account_id = account_id(&decoded)?;
 
-        let items = remote
-            .read(ReadOperation {
-                read_key: vec![account_id.clone()],
+        let note_to_self = flags
+            .iter()
+            .filter(|f| f.target == FlagTarget::NoteToSelf)
+            .fold((None, None), |acc, f| {
+                (f.archived.or(acc.0), f.marked_unread.or(acc.1))
+            });
+        let others: Vec<&FlagChange> = flags
+            .iter()
+            .filter(|f| f.target != FlagTarget::NoteToSelf)
+            .collect();
+        let wants = |kind: Kind| {
+            others.iter().any(|f| match &f.target {
+                FlagTarget::Conversation(PinTarget::Contact { .. }) => kind == Kind::Contact,
+                FlagTarget::Conversation(PinTarget::Group { .. }) => kind == Kind::Group,
+                FlagTarget::NoteToSelf => false,
             })
-            .await?;
-        let [item] = items.items.as_slice() else {
-            return Err(SignalError::Verification("account record missing"));
         };
-        if item.key != account_id {
-            return Err(SignalError::Verification("account record has another id"));
+        let needs_account = !pins.is_empty() || note_to_self != (None, None);
+        let wanted: Vec<(Vec<u8>, Kind)> = decoded
+            .identifiers
+            .iter()
+            .filter_map(|id| {
+                let kind = match id.r#type {
+                    TYPE_ACCOUNT if needs_account => Kind::Account,
+                    TYPE_CONTACT if wants(Kind::Contact) => Kind::Contact,
+                    TYPE_GROUP_V2 if wants(Kind::Group) => Kind::Group,
+                    _ => return None,
+                };
+                Some((id.raw.clone(), kind))
+            })
+            .collect();
+
+        let mut records: Vec<(Vec<u8>, Kind, Vec<u8>)> = Vec::with_capacity(wanted.len());
+        for batch in wanted.chunks(READ_BATCH) {
+            let items = remote
+                .read(ReadOperation {
+                    read_key: batch.iter().map(|(id, _)| id.clone()).collect(),
+                })
+                .await?;
+            for item in items.items {
+                let Some((_, kind)) = batch.iter().find(|(id, _)| *id == item.key) else {
+                    return Err(SignalError::Verification("storage record not asked for"));
+                };
+                let key = StorageKey::derive_item_key_from_record_ikm(ikm, &item.key);
+                match aes_256_gcm_decrypt_signal(&key, &item.value) {
+                    Ok(record) => records.push((item.key, *kind, record.to_vec())),
+                    // A record Still cannot read is not one it changes.
+                    Err(_) if *kind != Kind::Account => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
-        let record = aes_256_gcm_decrypt_signal(
-            &StorageKey::derive_item_key_from_record_ikm(&decoded.record_ikm, &account_id),
-            &item.value,
-        )?;
 
-        let Some(new_record) = with_pins(&record, changes)? else {
+        // The records to replace: old id, kind, new content.
+        let mut replaced: Vec<(Vec<u8>, Kind, Vec<u8>)> = Vec::new();
+        if needs_account {
+            let Some((_, _, record)) = records.iter().find(|(id, ..)| *id == account_id) else {
+                return Err(SignalError::Verification("account record missing"));
+            };
+            let mut changed = with_pins(record, pins)?;
+            let current = changed.as_deref().unwrap_or(record);
+            if let Some(next) = with_flags(current, Kind::Account, note_to_self)? {
+                changed = Some(next);
+            }
+            if let Some(next) = changed {
+                replaced.push((account_id.clone(), Kind::Account, next));
+            }
+        }
+        for (id, kind, record) in &records {
+            if *kind == Kind::Account {
+                continue;
+            }
+            let marks = others
+                .iter()
+                .filter(
+                    |f| matches!(&f.target, FlagTarget::Conversation(t) if kind.names(record, t)),
+                )
+                .fold((None, None), |acc, f| {
+                    (f.archived.or(acc.0), f.marked_unread.or(acc.1))
+                });
+            if marks == (None, None) {
+                continue;
+            }
+            if let Some(next) = with_flags(record, *kind, marks)? {
+                replaced.push((id.clone(), *kind, next));
+            }
+        }
+        if replaced.is_empty() {
             return Ok(PinOutcome::Unchanged);
-        };
-        let mut new_id = vec![0u8; RAW_ID_LEN];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut new_id);
-        let version = wire.version + 1;
-        let new_manifest = next_manifest(&manifest, version, device_id, &account_id, &new_id)?;
-        validate(&manifest, &new_manifest, &account_id, &new_id)?;
+        }
 
+        let ids: Vec<(Vec<u8>, Vec<u8>)> = replaced
+            .iter()
+            .map(|(old, ..)| {
+                let mut new_id = vec![0u8; RAW_ID_LEN];
+                rand::RngCore::fill_bytes(&mut rand::rng(), &mut new_id);
+                (old.clone(), new_id)
+            })
+            .collect();
+        let version = wire.version + 1;
+        let new_manifest = next_manifest(&manifest, version, device_id, &ids)?;
+        validate(&manifest, &new_manifest, &ids)?;
+
+        let mut insert_item = Vec::with_capacity(replaced.len());
+        for ((_, _, record), (_, new_id)) in replaced.iter().zip(&ids) {
+            insert_item.push(StorageItem {
+                value: aes_256_gcm_encrypt_signal(
+                    &StorageKey::derive_item_key_from_record_ikm(ikm, new_id),
+                    record,
+                )?,
+                key: new_id.clone(),
+            });
+        }
         let operation = WriteOperation {
             manifest: Some(StorageManifest {
                 version,
@@ -202,14 +333,8 @@ pub async fn change_pins(
                     &new_manifest,
                 )?,
             }),
-            insert_item: vec![StorageItem {
-                value: aes_256_gcm_encrypt_signal(
-                    &StorageKey::derive_item_key_from_record_ikm(&decoded.record_ikm, &new_id),
-                    &new_record,
-                )?,
-                key: new_id,
-            }],
-            delete_key: vec![account_id],
+            insert_item,
+            delete_key: ids.into_iter().map(|(old, _)| old).collect(),
             clear_all: false,
         };
         if remote.write(operation).await? {
@@ -223,6 +348,115 @@ pub async fn change_pins(
     Err(SignalError::Transport(
         "storage write kept conflicting".into(),
     ))
+}
+
+/// The kinds of record Still changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Contact,
+    Group,
+    Account,
+}
+
+impl Kind {
+    /// The field of `StorageRecord` that holds it, and its archived and unread fields.
+    fn fields(self) -> (u32, u32, u32) {
+        match self {
+            Kind::Contact => (RECORD_CONTACT, CONTACT_ARCHIVED, CONTACT_MARKED_UNREAD),
+            Kind::Group => (RECORD_GROUP_V2, GROUP_ARCHIVED, GROUP_MARKED_UNREAD),
+            Kind::Account => (
+                RECORD_ACCOUNT,
+                ACCOUNT_NOTE_TO_SELF_ARCHIVED,
+                ACCOUNT_NOTE_TO_SELF_MARKED_UNREAD,
+            ),
+        }
+    }
+
+    /// Whether a decrypted record of this kind is the one for `target`.
+    fn names(self, record: &[u8], target: &PinTarget) -> bool {
+        match (
+            StorageRecord::decode(record).ok().and_then(|r| r.record),
+            target,
+        ) {
+            (Some(storage_record::Record::Contact(c)), PinTarget::Contact { aci, .. }) => {
+                self == Kind::Contact && parse_aci(Some(&c.aci), Some(&c.aci_binary)) == Some(*aci)
+            }
+            (Some(storage_record::Record::GroupV2(g)), PinTarget::Group { master_key }) => {
+                self == Kind::Group && g.master_key == master_key
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The record with new archived and unread marks, or `None` if it has them already.
+fn with_flags(
+    record: &[u8],
+    kind: Kind,
+    (archived, marked_unread): (Option<bool>, Option<bool>),
+) -> Result<Option<Vec<u8>>> {
+    let (record_field, archived_field, unread_field) = kind.fields();
+    let [(number, inner)] = fields(record)?[..] else {
+        return Err(SignalError::Verification(
+            "storage record with several parts",
+        ));
+    };
+    if number != record_field {
+        return Err(SignalError::Verification("storage record of another kind"));
+    }
+    let inner = payload(inner)?;
+
+    // What other clients will read must be the old record with the new marks.
+    let old = StorageRecord::decode(record)?.record;
+    let mut expected = old.clone();
+    match expected.as_mut() {
+        Some(storage_record::Record::Contact(ContactRecord {
+            archived: a,
+            marked_unread: u,
+            ..
+        }))
+        | Some(storage_record::Record::GroupV2(GroupV2Record {
+            archived: a,
+            marked_unread: u,
+            ..
+        }))
+        | Some(storage_record::Record::Account(AccountRecord {
+            note_to_self_archived: a,
+            note_to_self_marked_unread: u,
+            ..
+        })) => {
+            *a = archived.unwrap_or(*a);
+            *u = marked_unread.unwrap_or(*u);
+        }
+        _ => return Err(SignalError::Verification("storage record of another kind")),
+    }
+    if expected == old {
+        return Ok(None);
+    }
+
+    let marks = [(archived_field, archived), (unread_field, marked_unread)];
+    let mut new_inner = Vec::with_capacity(inner.len() + 4);
+    for (number, field) in fields(inner)? {
+        if !marks
+            .iter()
+            .any(|(n, value)| *n == number && value.is_some())
+        {
+            new_inner.extend_from_slice(field);
+        }
+    }
+    for (number, value) in marks {
+        // proto3 leaves out a false bool, as other clients do.
+        if value == Some(true) {
+            prost::encoding::bool::encode(number, &true, &mut new_inner);
+        }
+    }
+    let mut new_record = Vec::with_capacity(new_inner.len() + 4);
+    put_bytes(record_field, &new_inner, &mut new_record);
+    if StorageRecord::decode(new_record.as_slice())?.record == expected {
+        Ok(Some(new_record))
+    } else {
+        Err(SignalError::Verification("rewritten storage record"))
+    }
 }
 
 /// The id of the one account record a manifest must list.
@@ -285,37 +519,38 @@ fn with_pins(record: &[u8], changes: &[PinChange]) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// The manifest for the next version, with the account record under its new id.
+/// The manifest for the next version, with each replaced record under its new id.
 fn next_manifest(
     manifest: &[u8],
     version: u64,
     device_id: u32,
-    old_id: &[u8],
-    new_id: &[u8],
+    replaced: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<Vec<u8>> {
     let mut next = Vec::with_capacity(manifest.len() + 8);
     prost::encoding::uint64::encode(MANIFEST_VERSION, &version, &mut next);
     prost::encoding::uint32::encode(MANIFEST_SOURCE_DEVICE, &device_id, &mut next);
     for (number, field) in fields(manifest)? {
-        match number {
-            MANIFEST_VERSION | MANIFEST_SOURCE_DEVICE => {}
-            MANIFEST_IDENTIFIERS
-                if manifest_record::Identifier::decode(payload(field)?)?.raw == old_id =>
-            {
+        if matches!(number, MANIFEST_VERSION | MANIFEST_SOURCE_DEVICE) {
+            continue;
+        }
+        if number == MANIFEST_IDENTIFIERS {
+            let old = manifest_record::Identifier::decode(payload(field)?)?;
+            if let Some((_, new_id)) = replaced.iter().find(|(old_id, _)| *old_id == old.raw) {
                 let id = manifest_record::Identifier {
-                    raw: new_id.to_vec(),
-                    r#type: TYPE_ACCOUNT,
+                    raw: new_id.clone(),
+                    r#type: old.r#type,
                 };
                 put_bytes(MANIFEST_IDENTIFIERS, &id.encode_to_vec(), &mut next);
+                continue;
             }
-            _ => next.extend_from_slice(field),
         }
+        next.extend_from_slice(field);
     }
     Ok(next)
 }
 
-/// The checks of `StorageSyncValidations` that apply to replacing one record.
-fn validate(old: &[u8], new: &[u8], old_id: &[u8], new_id: &[u8]) -> Result<()> {
+/// The checks of `StorageSyncValidations` that apply to replacing records.
+fn validate(old: &[u8], new: &[u8], replaced: &[(Vec<u8>, Vec<u8>)]) -> Result<()> {
     let old = ManifestRecord::decode(old)?;
     let new = ManifestRecord::decode(new)?;
     let ids = |m: &ManifestRecord| -> HashSet<(Vec<u8>, i32)> {
@@ -326,15 +561,24 @@ fn validate(old: &[u8], new: &[u8], old_id: &[u8], new_id: &[u8]) -> Result<()> 
     };
     let raw_ids: HashSet<&[u8]> = new.identifiers.iter().map(|id| id.raw.as_slice()).collect();
     let mut expected = ids(&old);
-    let replaced = expected.remove(&(old_id.to_vec(), TYPE_ACCOUNT))
-        && expected.insert((new_id.to_vec(), TYPE_ACCOUNT));
+    let mut swapped = !replaced.is_empty();
+    for (old_id, new_id) in replaced {
+        let kind = old
+            .identifiers
+            .iter()
+            .find(|id| id.raw == *old_id)
+            .map(|id| id.r#type);
+        swapped &= kind.is_some_and(|kind| {
+            expected.remove(&(old_id.clone(), kind)) && expected.insert((new_id.clone(), kind))
+        });
+    }
 
-    let valid = replaced
+    let valid = swapped
         && new.version == old.version + 1
         && new.record_ikm == old.record_ikm
         && raw_ids.len() == new.identifiers.len()
         && ids(&new) == expected
-        && account_id(&new)? == new_id;
+        && account_id(&new).is_ok();
     if !valid {
         return Err(SignalError::Verification("rewritten storage manifest"));
     }
@@ -515,6 +759,67 @@ mod tests {
             let item_key = StorageKey::derive_item_key_from_record_ikm(&manifest.record_ikm, &id);
             let record = aes_256_gcm_decrypt_signal(&item_key, &state.2[&id]).unwrap();
             payload(fields(&record).unwrap()[0].1).unwrap().to_vec()
+        }
+
+        /// Adds records of other kinds, each with a field newer than the protos Still knows.
+        fn with(self, records: &[(u8, i32, storage_record::Record)]) -> Self {
+            let mut manifest = ManifestRecord::decode(self.manifest_bytes().as_slice()).unwrap();
+            {
+                let mut state = self.state.lock().unwrap();
+                for (byte, kind, record) in records {
+                    let id = vec![*byte; 16];
+                    let mut inner = match record {
+                        storage_record::Record::Contact(c) => c.encode_to_vec(),
+                        storage_record::Record::GroupV2(g) => g.encode_to_vec(),
+                        _ => unreachable!(),
+                    };
+                    inner.extend(unknown_field());
+                    let mut plain = Vec::new();
+                    put_bytes(
+                        if *kind == TYPE_CONTACT {
+                            RECORD_CONTACT
+                        } else {
+                            RECORD_GROUP_V2
+                        },
+                        &inner,
+                        &mut plain,
+                    );
+                    let item_key =
+                        StorageKey::derive_item_key_from_record_ikm(&manifest.record_ikm, &id);
+                    state.2.insert(
+                        id.clone(),
+                        aes_256_gcm_encrypt_signal(&item_key, &plain).unwrap(),
+                    );
+                    manifest.identifiers.push(manifest_record::Identifier {
+                        raw: id,
+                        r#type: *kind,
+                    });
+                }
+                state.1 = aes_256_gcm_encrypt_signal(
+                    &key().derive_manifest_key(state.0),
+                    &manifest.encode_to_vec(),
+                )
+                .unwrap();
+            }
+            self
+        }
+
+        /// The decrypted records of one kind, by id.
+        fn records(&self, kind: i32) -> Vec<(Vec<u8>, Vec<u8>)> {
+            let manifest = ManifestRecord::decode(self.manifest_bytes().as_slice()).unwrap();
+            let state = self.state.lock().unwrap();
+            manifest
+                .identifiers
+                .iter()
+                .filter(|id| id.r#type == kind)
+                .filter_map(|id| {
+                    let item_key =
+                        StorageKey::derive_item_key_from_record_ikm(&manifest.record_ikm, &id.raw);
+                    // The placeholder from `new` is not readable, as some records are not.
+                    let record = aes_256_gcm_decrypt_signal(&item_key, &state.2[&id.raw]).ok()?;
+                    Some((id.raw.clone(), record.to_vec()))
+                })
+                .collect()
         }
 
         fn pins(&self) -> Vec<PinnedConversation> {
@@ -721,18 +1026,173 @@ mod tests {
         }
     }
 
+    fn flags(
+        target: FlagTarget,
+        archived: Option<bool>,
+        marked_unread: Option<bool>,
+    ) -> FlagChange {
+        FlagChange {
+            target,
+            archived,
+            marked_unread,
+        }
+    }
+
+    fn server_with_ada_and_a_group() -> Server {
+        let ada = ContactRecord {
+            aci_binary: Aci::from_uuid_bytes([1; 16]).service_id_binary(),
+            given_name: "Ada".into(),
+            profile_key: vec![3; 32],
+            ..Default::default()
+        };
+        let grace = ContactRecord {
+            aci: Aci::from_uuid_bytes([4; 16]).service_id_string(),
+            archived: true,
+            ..Default::default()
+        };
+        let family = GroupV2Record {
+            master_key: vec![2; 32],
+            marked_unread: true,
+            ..Default::default()
+        };
+        Server::new(&[pin(&group(2))], &IKM).with(&[
+            (0x11, TYPE_CONTACT, storage_record::Record::Contact(ada)),
+            (0x12, TYPE_CONTACT, storage_record::Record::Contact(grace)),
+            (0x13, TYPE_GROUP_V2, storage_record::Record::GroupV2(family)),
+        ])
+    }
+
+    #[tokio::test]
+    async fn archived_and_unread_marks_touch_nothing_else() {
+        let server = server_with_ada_and_a_group();
+        let (contacts, groups) = (server.records(TYPE_CONTACT), server.records(TYPE_GROUP_V2));
+        let account = server.account_bytes();
+
+        let changes = [
+            flags(FlagTarget::Conversation(contact(1)), Some(true), Some(true)),
+            flags(FlagTarget::Conversation(group(2)), None, Some(false)),
+            flags(FlagTarget::NoteToSelf, Some(true), None),
+            // No record of its own: left out.
+            flags(FlagTarget::Conversation(contact(9)), Some(true), None),
+        ];
+        let outcome = change_storage(&server, &key(), 3, &[], &changes)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            PinOutcome::Written {
+                previous: 41,
+                version: 42
+            }
+        );
+        assert_eq!(*server.writes.lock().unwrap(), 1);
+
+        // Ada's record has a new id and the marks; every other byte is as before.
+        let after = server.records(TYPE_CONTACT);
+        let (old_ada, new_ada) = (
+            &contacts[0],
+            after
+                .iter()
+                .find(|(id, _)| *id != contacts[0].0 && *id != contacts[1].0)
+                .unwrap(),
+        );
+        let inner = |r: &[u8]| payload(fields(r).unwrap()[0].1).unwrap().to_vec();
+        assert_eq!(
+            others(
+                &inner(&old_ada.1),
+                &[CONTACT_ARCHIVED, CONTACT_MARKED_UNREAD]
+            ),
+            others(
+                &inner(&new_ada.1),
+                &[CONTACT_ARCHIVED, CONTACT_MARKED_UNREAD]
+            )
+        );
+        let ada = ContactRecord::decode(inner(&new_ada.1).as_slice()).unwrap();
+        assert!(ada.archived && ada.marked_unread);
+        // Grace was not asked about and keeps her record.
+        assert!(after.contains(&contacts[1]));
+
+        let group_after = server.records(TYPE_GROUP_V2);
+        assert_ne!(group_after[0].0, groups[0].0);
+        assert_eq!(
+            others(&inner(&groups[0].1), &[GROUP_MARKED_UNREAD]),
+            others(&inner(&group_after[0].1), &[GROUP_MARKED_UNREAD])
+        );
+        assert!(
+            !GroupV2Record::decode(inner(&group_after[0].1).as_slice())
+                .unwrap()
+                .marked_unread
+        );
+
+        let new_account = server.account_bytes();
+        assert!(
+            AccountRecord::decode(new_account.as_slice())
+                .unwrap()
+                .note_to_self_archived
+        );
+        assert_eq!(
+            others(&account, &[ACCOUNT_NOTE_TO_SELF_ARCHIVED]),
+            others(&new_account, &[ACCOUNT_NOTE_TO_SELF_ARCHIVED])
+        );
+        assert_eq!(server.pins(), [pin(&group(2))]);
+        assert_eq!(server.state.lock().unwrap().2.len(), 6);
+
+        // Asking again changes nothing.
+        let again = change_storage(&server, &key(), 3, &[], &changes)
+            .await
+            .unwrap();
+        assert_eq!(again, PinOutcome::Unchanged);
+        assert_eq!(*server.writes.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn pins_and_marks_go_out_in_one_write() {
+        let server = server_with_ada_and_a_group();
+        let outcome = change_storage(
+            &server,
+            &key(),
+            2,
+            &[change(group(2), false)],
+            &[
+                flags(FlagTarget::Conversation(group(2)), Some(true), None),
+                flags(FlagTarget::Conversation(contact(4)), Some(false), None),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            PinOutcome::Written {
+                previous: 41,
+                version: 42
+            }
+        );
+        assert!(server.pins().is_empty());
+        let inner = |r: &[u8]| payload(fields(r).unwrap()[0].1).unwrap().to_vec();
+        let group =
+            GroupV2Record::decode(inner(&server.records(TYPE_GROUP_V2)[0].1).as_slice()).unwrap();
+        assert!(group.archived && group.marked_unread);
+        let unarchived = server
+            .records(TYPE_CONTACT)
+            .iter()
+            .map(|(_, r)| ContactRecord::decode(inner(r).as_slice()).unwrap())
+            .filter(|c| !c.aci.is_empty())
+            .all(|c| !c.archived);
+        assert!(unarchived);
+    }
+
     #[test]
     fn a_manifest_that_lost_or_repeats_a_record_is_refused() {
         let server = Server::new(&[], &IKM);
         let old = server.manifest_bytes();
-        let new_id = [0xBB; 16];
-        let good = next_manifest(&old, 42, 2, &ACCOUNT_ID, &new_id).unwrap();
-        assert!(validate(&old, &good, &ACCOUNT_ID, &new_id).is_ok());
+        let swap = [(ACCOUNT_ID.to_vec(), vec![0xBB; 16])];
+        let good = next_manifest(&old, 42, 2, &swap).unwrap();
+        assert!(validate(&old, &good, &swap).is_ok());
 
         let broken = |edit: fn(&mut ManifestRecord)| {
             let mut m = ManifestRecord::decode(good.as_slice()).unwrap();
             edit(&mut m);
-            validate(&old, &m.encode_to_vec(), &ACCOUNT_ID, &new_id)
+            validate(&old, &m.encode_to_vec(), &swap)
         };
         assert!(broken(|_| {}).is_ok());
         assert!(broken(|m| m.version += 1).is_err());

@@ -17,7 +17,7 @@ protocol stores and drives higher-level workflows.
 | [`src/messages.rs`](src/messages.rs) | Multi-device 1:1 send, multi-recipient Sealed Sender send, delivery outcomes (`Sent`, `MismatchedDevices`, `StaleDevices`, `RateLimited`, `Unauthorized`, `Disconnected`), and 413 handling. |
 | [`src/cdn.rs`](src/cdn.rs) | Signal attachment padding + `AES-256-CBC` / `HMAC-SHA256` cipher, CDN2 resumable upload and bounded download with `Retry-After` handling. |
 | [`src/directory.rs`](src/directory.rs) | Profile fetch/decrypt, Groups v2 fetch/decrypt/create/mutate (`zkgroup`), Storage Service manifest & item decrypt, and linked device name decryption. |
-| [`src/storage_pins.rs`](src/storage_pins.rs) | The only write to the Storage Service: changes the account's pins and leaves everything else as it is. |
+| [`src/storage_pins.rs`](src/storage_pins.rs) | The only write to the Storage Service: changes pins, archive flags and unread marks and leaves everything else as it is. |
 | [`src/provisioning.rs`](src/provisioning.rs) | Secondary device linking WebSocket (`ProvisioningConnection`), QR URL generation, `ProvisionEnvelope` decrypt, and `PUT /v1/devices` registration. |
 | [`src/registration.rs`](src/registration.rs) | Primary device promotion (`become_main_device`), SVR2 / KBS PIN normalization, and encrypted profile field upload. |
 | [`src/backup.rs`](src/backup.rs) | Signal Backup archive framing, HKDF key derivation, `AES-256-CBC` + `HMAC-SHA256`, gzip decompression, and history protobuf decoding. |

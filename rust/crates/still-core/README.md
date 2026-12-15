@@ -29,10 +29,12 @@ events) are injected through traits in [`src/platform.rs`](src/platform.rs).
   `StillStore::session_lock()` so concurrent sends and receives never corrupt session
   state.
 - **Storage Service:** Still reads Signal's Storage Service to import contacts, groups, pins,
-  mutes, and archive flags: when another device announces a change (`FetchLatest`), and every
-  6 hours otherwise. It writes **only pins** changed on this device. All other bytes of the
-  account record and the manifest are copied as they are, and a write that fails a check is not
-  sent, preventing accidental corruption of the account's cloud manifest.
+  mutes, archive flags and conversations marked unread: when another device announces a change
+  (`FetchLatest`), and every 6 hours otherwise. It writes **only pins, archive flags and unread
+  marks** changed on this device, in the account record and in the record of that contact or
+  group. All other bytes of these records and of the manifest are copied as they are, and a
+  write that fails a check is not sent, preventing accidental corruption of the account's cloud
+  manifest. A contact or group without a record of its own is left out.
 - **Unauthenticated WebSocket hygiene:** A dedicated watcher evicts `unauth_ws` when it
   closes or on network change so Sealed Sender and prekey lookups reconnect cleanly.
 - **Privacy-safe logging:** Log messages emit status codes, error categories, and numeric

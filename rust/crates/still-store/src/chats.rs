@@ -127,6 +127,13 @@ pub struct AttachmentRow {
     pub local_path: Option<String>,
 }
 
+/// A mark of a conversation that the Storage Service keeps for every device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
+    Archived = 0,
+    MarkedUnread = 1,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchRow {
     pub message_id: i64,
@@ -413,6 +420,10 @@ impl<'a> ChatDao<'a> {
              WHERE id = ?4",
             params![at, snippet, unread_delta, id],
         )?;
+        // A message ends "marked unread", as in Signal: the conversation shows its real count.
+        if unread_delta > 0 {
+            self.clear_marked_unread(id)?;
+        }
         Ok(())
     }
 
@@ -680,6 +691,7 @@ impl<'a> ChatDao<'a> {
         )?;
         self.conn
             .execute("UPDATE thread SET unread = 0 WHERE id = ?1", [thread_id])?;
+        self.clear_marked_unread(thread_id)?;
         Ok(unread)
     }
 
@@ -820,6 +832,7 @@ impl<'a> ChatDao<'a> {
             "UPDATE thread SET lastMessageAt = 0, snippet = NULL, unread = 0 WHERE id = ?1",
             [thread_id],
         )?;
+        self.clear_marked_unread(thread_id)?;
         Ok(())
     }
 
@@ -859,21 +872,114 @@ impl<'a> ChatDao<'a> {
     }
 
     /// Shows a conversation as unread without touching its messages, as Signal's "Mark unread"
-    /// does: it counts as one until it is opened or a message arrives. One with unread messages
-    /// stays as it is.
-    pub fn mark_thread_unread(&self, thread_id: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE thread SET unread = 1 WHERE id = ?1 AND unread = 0",
+    /// does: it counts as one until it is read or a message arrives. Returns whether that is new,
+    /// and so for the account to learn.
+    pub fn mark_thread_unread(&self, thread_id: i64) -> Result<bool> {
+        if self.is_marked_unread(thread_id)? {
+            return Ok(false);
+        }
+        self.set_marked_unread(thread_id, true)?;
+        self.add_pending_flag(thread_id, Flag::MarkedUnread, true)?;
+        Ok(true)
+    }
+
+    /// Ends "marked unread" because the conversation was read or written to; the account learns
+    /// of it. Returns whether it was marked.
+    pub fn clear_marked_unread(&self, thread_id: i64) -> Result<bool> {
+        if !self.is_marked_unread(thread_id)? {
+            return Ok(false);
+        }
+        self.set_marked_unread(thread_id, false)?;
+        self.add_pending_flag(thread_id, Flag::MarkedUnread, false)?;
+        Ok(true)
+    }
+
+    pub fn is_marked_unread(&self, thread_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM marked_unread WHERE threadId = ?1)",
             [thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Sets the mark without telling the account, for marks that come from it. A marked
+    /// conversation counts as at least one unread; an unmarked one counts its unread messages.
+    pub fn set_marked_unread(&self, thread_id: i64, marked: bool) -> Result<()> {
+        if marked {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO marked_unread (threadId) VALUES (?1)",
+                [thread_id],
+            )?;
+            self.conn.execute(
+                "UPDATE thread SET unread = 1 WHERE id = ?1 AND unread = 0",
+                [thread_id],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM marked_unread WHERE threadId = ?1", [thread_id])?;
+            let left = self.count_unread(thread_id)?;
+            self.conn.execute(
+                "UPDATE thread SET unread = ?1 WHERE id = ?2",
+                params![left, thread_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Sets the count of unread messages; a conversation marked unread keeps at least one.
+    pub fn set_thread_unread(&self, thread_id: i64, unread: i32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE thread
+             SET unread = MAX(?1, EXISTS(SELECT 1 FROM marked_unread WHERE threadId = ?2))
+             WHERE id = ?2",
+            params![unread, thread_id],
         )?;
         Ok(())
     }
 
-    pub fn set_thread_unread(&self, thread_id: i64, unread: i32) -> Result<()> {
+    /// Notes that the account still has to learn about an archived or unread mark set here.
+    pub fn add_pending_flag(&self, thread_id: i64, flag: Flag, value: bool) -> Result<()> {
         self.conn.execute(
-            "UPDATE thread SET unread = ?1 WHERE id = ?2",
-            params![unread, thread_id],
+            "INSERT OR REPLACE INTO pending_flag (threadId, flag, value) VALUES (?1, ?2, ?3)",
+            params![thread_id, flag as i32, value as i32],
         )?;
+        Ok(())
+    }
+
+    pub fn pending_flags(&self) -> Result<Vec<(i64, Flag, bool)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT threadId, flag, value FROM pending_flag ORDER BY threadId, flag")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let flag = if r.get::<_, i32>(1)? == Flag::Archived as i32 {
+                    Flag::Archived
+                } else {
+                    Flag::MarkedUnread
+                };
+                Ok((r.get(0)?, flag, r.get::<_, i32>(2)? != 0))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forgets a pending mark, unless it was changed again in the meantime.
+    pub fn remove_pending_flag(&self, thread_id: i64, flag: Flag, value: bool) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_flag WHERE threadId = ?1 AND flag = ?2 AND value = ?3",
+            params![thread_id, flag as i32, value as i32],
+        )?;
+        Ok(())
+    }
+
+    /// Puts marks changed here back over the ones just read from the account.
+    pub fn reapply_pending_flags(&self) -> Result<()> {
+        for (thread_id, flag, value) in self.pending_flags()? {
+            match flag {
+                Flag::Archived => self.set_archived(thread_id, value)?,
+                Flag::MarkedUnread => self.set_marked_unread(thread_id, value)?,
+            }
+        }
         Ok(())
     }
 

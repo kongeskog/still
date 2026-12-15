@@ -239,7 +239,9 @@ impl<'a> AccountDao<'a> {
             "kyber_prekey",
             "kyber_used",
             "envelope_cache",
-            "pending_pin", // the new account must not get the pins of the old one
+            // The new account must not get the pins and marks of the old one.
+            "pending_pin",
+            "pending_flag",
         ] {
             self.conn.execute(&format!("DELETE FROM `{table}`"), [])?;
         }
