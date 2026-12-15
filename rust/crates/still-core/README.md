@@ -11,7 +11,7 @@ events) are injected through traits in [`src/platform.rs`](src/platform.rs).
 |---|---|
 | [`src/engine.rs`](src/engine.rs) | Public `StillEngine` façade: DB open/migrate, lifecycle (`start_receiving`, `notify_network_changed`, `shutdown`), queries, user actions, legacy DB/attachment cleanup, and background task orchestration. |
 | [`src/receive.rs`](src/receive.rs) | Authenticated chat WebSocket loop with Doze-safe wake/sleep, reconnect backoff (reset only after `QueueEmpty` or sustained connection), envelope persistence (`pending_envelope`), decryption under `session_lock()`, and resend requests. |
-| [`src/processor.rs`](src/processor.rs) | Transactional `EnvelopeProcessor`: routes decrypted `DataMessage`, `EditMessage`, `CallMessage`, `SyncMessage`, and `ReceiptMessage` into SQLite (mentions, quotes, reactions, deletes, disappearing timers, group staleness, call events). |
+| [`src/processor.rs`](src/processor.rs) | Transactional `EnvelopeProcessor`: routes decrypted `DataMessage`, `EditMessage`, `CallMessage`, `SyncMessage`, and `ReceiptMessage` into SQLite (mentions, quotes, reactions, polls, deletes, disappearing timers, group staleness, call events). |
 | [`src/sender.rs`](src/sender.rs) | 1:1, Note-to-Self, and Groups v2 delivery with `session_lock()` serialization, mismatched/stale device reconciliation, Sender Key distribution, Sealed Sender with automatic unsealed fallback, untrusted identity approval on retry, and resend fulfillment via `send_log`. |
 | [`src/prekeys.rs`](src/prekeys.rs) | Automatic EC one-time, signed, and Kyber-1024 prekey replenishment, rotation, and pruning; stages generated private keys in SQLite *before* uploading public keys to Signal. |
 | [`src/attachments.rs`](src/attachments.rs) | Outgoing file vaulting (streaming `.stla` encryption), CDN2 uploads/downloads, `text/x-signal-plain` long-message inlining, streaming decrypt-to-file for external viewers, and legacy plaintext fallback gated strictly on file extension. |
@@ -20,6 +20,7 @@ events) are injected through traits in [`src/platform.rs`](src/platform.rs).
 | [`src/history.rs`](src/history.rs) | History transfer download, decryption, and import after linking; survives transient WebSocket reconnects without discarding the ephemeral transfer key. |
 | [`src/registration.rs`](src/registration.rs) | Promoting a linked Still device to device 1 (`become_main_device`) without SMS re-registration or safety-number changes. |
 | [`src/calls.rs`](src/calls.rs) | Bridge between RingRTC callbacks and Signal's encrypted `CallMessage` envelopes + TURN server credentials. |
+| [`src/labels.rs`](src/labels.rs) | Text the core writes into conversations (placeholders, event lines, list previews); English by default, replaced by Android's `label_*` strings. |
 | [`src/platform.rs`](src/platform.rs) | `PlatformPower` (`is_interactive`, `hold_wakelock`, `release_wakelock`, `sleep_awake`, `cancel_sleep`), RAII `WakeLockGuard`, `EventSink`, and `LinkState`. |
 
 ## Key invariants

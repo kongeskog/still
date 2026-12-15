@@ -24,12 +24,16 @@ import com.kongeskog.still.ui.SpikeScreen
 import com.mudita.mmd.ThemeMMD
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.kongeskog.still.ui.AttachScreen
 import com.kongeskog.still.ui.AttachmentItem
 import com.kongeskog.still.ui.AttachmentType
 import com.kongeskog.still.ui.BubbleItem
 import com.kongeskog.still.ui.CallScreen
 import com.kongeskog.still.ui.CallUi
 import com.kongeskog.still.ui.NewGroupScreen
+import com.kongeskog.still.ui.NewPollScreen
+import com.kongeskog.still.ui.PollOptionUi
+import com.kongeskog.still.ui.PollUi
 import com.kongeskog.still.ui.SafetyNumberScreen
 import com.kongeskog.still.ui.SearchItem
 import com.kongeskog.still.ui.SearchScreen
@@ -118,6 +122,20 @@ class DemoActivity : ComponentActivity() {
                         onBack = {}, onDetails = {}, onMessage = {}, onRetry = {}, onTyping = {}, onCall = {}, onSend = { _ -> },
                     )
                     "message" -> MessageScreen(MessageActionsUi("Yes. Ten at the gate?", "21 Nov, 9:14 AM", "Read", own = true, canEdit = true), {}, {}, {}, {}, {}, {}, {})
+                    "poll" -> ConversationScreen(
+                        "Book club", "Signal", listOf(
+                            BubbleItem(1, true, null, "When do we meet next?", "9:12 AM ✓✓", poll = PollUi(
+                                listOf(PollOptionUi("Friday", 2, false), PollOptionUi("Saturday", 3, true)), allowMultiple = false, ended = false, canVote = true,
+                            )),
+                            BubbleItem(2, false, "Grace Hopper", "What shall we read?", "9:30 AM", poll = PollUi(
+                                listOf(PollOptionUi("Emma", 4, true), PollOptionUi("Middlemarch", 1, false)), allowMultiple = true, ended = true, canVote = false,
+                            )),
+                        ),
+                        showSenders = true, largeText = false, enterSends = false, replyingTo = null, onCancelReply = {},
+                        onBack = {}, onDetails = {}, onMessage = {}, onRetry = {}, onTyping = {}, onSend = { _ -> },
+                    )
+                    "attach" -> AttachScreen({}, {}, {}, {})
+                    "newpoll" -> NewPollScreen({}) { _, _, _ -> }
                     "details" -> DetailsScreen(DetailsUi(title = "Book club", label = "Group · 4 members", isGroup = true, timer = "1 wk", canEdit = true, muted = false, pinned = true, canLeave = true, members = people), {}, {}, {}, {}, {}, {})
                     "timer" -> TimerScreen(604800, { if (it == 0) "Off" else "$it s" }, {}, {})
                     "contacts" -> ContactsScreen(people, {}, onNewGroup = {}) {}

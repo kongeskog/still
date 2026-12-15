@@ -8,7 +8,6 @@
     <string name="app_delivered">Zugestellt</string>
     <string name="app_device_removed">Gerät entfernt.</string>
     <string name="app_edited">Bearbeitet · </string>
-    <string name="app_group">Gruppe</string>
     <string name="app_group_name">Gruppenname</string>
     <string name="app_incoming_call">Eingehender Anruf…</string>
     <string name="app_load_earlier">Ältere laden</string>
@@ -41,8 +40,6 @@
     <string name="app_link_device">Dieses Gerät koppeln?</string>
     <string name="app_link_warning">Es liest alle Nachrichten und kann in deinem Namen schreiben. Koppele nur ein Gerät, das dir gehört.</string>
     <string name="app_link">Koppeln</string>
-    <string name="app_signed_out">Von Signal abgemeldet. Bitte erneut koppeln.</string>
-    <string name="app_signal_version_unsupported">Signal akzeptiert diese Version nicht mehr. Still muss aktualisiert werden.</string>
     <string name="app_not_a_link_code">Das ist kein Signal-Kopplungscode.</string>
     <string name="app_no_room_for_another_device">Signal hat keinen Platz für ein weiteres Gerät.</string>
     <string name="app_only_main_device_can_link">Nur das Hauptgerät kann ein weiteres Gerät koppeln.</string>

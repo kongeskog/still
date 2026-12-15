@@ -390,6 +390,26 @@ mod tests {
     }
 
     #[test]
+    fn database_from_before_polls_gains_their_tables() {
+        let path = temp_path("no-polls");
+        let key = [7u8; DB_KEY_LEN];
+        let polls = |store: &StillStore| {
+            store.with_conn(|c| chats::ChatDao::new(c).polls_for_thread(1).map(|p| p.len()))
+        };
+        let store = StillStore::open(&path, &key).unwrap();
+        store
+            .with_conn(|c| {
+                c.execute_batch("DROP TABLE poll; DROP TABLE poll_option; DROP TABLE poll_vote;")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(polls(&store).is_err());
+        drop(store);
+        assert_eq!(polls(&StillStore::open(&path, &key).unwrap()).unwrap(), 0);
+        cleanup_db(&path);
+    }
+
+    #[test]
     fn migrates_plaintext_room_v12_db_to_encrypted_with_all_tables() {
         let plain_path = temp_path("room-v12-plain");
         let enc_path = temp_path("room-v12-enc");

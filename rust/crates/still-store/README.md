@@ -9,9 +9,9 @@ migration, and the `.stla` encrypted attachment vault.
 | File | Responsibility |
 |---|---|
 | [`src/lib.rs`](src/lib.rs) | `StillStore` handle, raw-key SQLCipher v4 keying, `PRAGMA` hardening, transaction wrapper, `session_lock()`, and atomic legacy migration. |
-| [`src/schema.rs`](src/schema.rs) | Schema v12 DDL (matching Still `0.1.x` Room tables/indices so upgrades migrate cleanly without re-linking). |
+| [`src/schema.rs`](src/schema.rs) | Schema v12 DDL (matching Still `0.1.x` Room tables/indices so upgrades migrate cleanly without re-linking), plus the poll tables added since. |
 | [`src/account.rs`](src/account.rs) | `AccountDao`: account credentials, ACI/PNI identity keypairs, registration IDs, profile/storage keys, prekey cursors, `history_state`, and `settings`. |
-| [`src/chats.rs`](src/chats.rs) | `ChatDao`: `recipient`, `thread`, `message`, `attachment`, `reaction`, `send_log`, `pending_envelope`, disappearing-message expiry queries, and search. |
+| [`src/chats.rs`](src/chats.rs) | `ChatDao`: `recipient`, `thread`, `message`, `attachment`, `reaction`, `poll`, `send_log`, `pending_envelope`, disappearing-message expiry queries, and search. |
 | [`src/protocol.rs`](src/protocol.rs) | `SignalProtocolStore`: implements `libsignal_protocol`'s `IdentityKeyStore`, `PreKeyStore`, `SignedPreKeyStore`, `KyberPreKeyStore`, `SessionStore`, and `SenderKeyStore` for both `AccountKind::Aci` and `AccountKind::Pni`. |
 | [`src/attachments.rs`](src/attachments.rs) | `AttachmentVault`: chunked `AES-256-GCM-SIV` `.stla` encryption/decryption (in-memory and streaming file-to-file) with atomic writes. |
 

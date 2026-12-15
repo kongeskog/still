@@ -127,6 +127,42 @@ pub struct AttachmentRow {
     pub local_path: Option<String>,
 }
 
+/// A poll, stored next to the message that carries it (whose body is the question).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollRow {
+    pub message_id: i64,
+    pub question: String,
+    pub allow_multiple: bool,
+    pub ended: bool,
+    pub options: Vec<String>,
+    pub votes: Vec<PollVoteRow>,
+}
+
+impl PollRow {
+    /// Whether `positions` is something a voter may choose right now; empty takes a vote back.
+    pub fn accepts(&self, positions: &[u32]) -> bool {
+        !self.ended
+            && (self.allow_multiple || positions.len() <= 1)
+            && positions.iter().all(|&p| (p as usize) < self.options.len())
+    }
+
+    /// This account's vote, if it ever cast one.
+    pub fn own_vote(&self) -> Option<&PollVoteRow> {
+        self.votes.iter().find(|v| v.voter_id == 0)
+    }
+}
+
+/// One person's latest vote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollVoteRow {
+    /// 0 for this account, like the reactor of a reaction.
+    pub voter_id: i64,
+    /// How often they have voted; a vote only replaces one with a lower count.
+    pub vote_count: u32,
+    /// Chosen options by position. Empty after a vote was taken back.
+    pub positions: Vec<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchRow {
     pub message_id: i64,
@@ -577,6 +613,134 @@ impl<'a> ChatDao<'a> {
             "DELETE FROM reaction WHERE messageId = ?1 AND reactorId = ?2",
             params![message_id, reactor_id],
         )?;
+        Ok(())
+    }
+
+    pub fn insert_poll(&self, row: &PollRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO poll (messageId, question, allowMultiple, ended) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                row.message_id,
+                row.question,
+                row.allow_multiple as i32,
+                row.ended as i32
+            ],
+        )?;
+        let mut stmt = self
+            .conn
+            .prepare("INSERT INTO poll_option (messageId, position, text) VALUES (?1, ?2, ?3)")?;
+        for (position, text) in row.options.iter().enumerate() {
+            stmt.execute(params![row.message_id, position as i64, text])?;
+        }
+        for vote in &row.votes {
+            self.put_poll_vote(row.message_id, vote)?;
+        }
+        Ok(())
+    }
+
+    pub fn poll(&self, message_id: i64) -> Result<Option<PollRow>> {
+        Ok(self.polls_where("p.messageId = ?1", message_id)?.pop())
+    }
+
+    pub fn polls_for_thread(&self, thread_id: i64) -> Result<Vec<PollRow>> {
+        self.polls_where(
+            "p.messageId IN (SELECT id FROM message WHERE threadId = ?1)",
+            thread_id,
+        )
+    }
+
+    fn polls_where(&self, condition: &str, id: i64) -> Result<Vec<PollRow>> {
+        let mut polls = self
+            .conn
+            .prepare(&format!(
+                "SELECT p.messageId, p.question, p.allowMultiple, p.ended FROM poll p WHERE {condition}"
+            ))?
+            .query_map([id], |r| {
+                Ok(PollRow {
+                    message_id: r.get(0)?,
+                    question: r.get(1)?,
+                    allow_multiple: r.get::<_, i32>(2)? != 0,
+                    ended: r.get::<_, i32>(3)? != 0,
+                    options: Vec::new(),
+                    votes: Vec::new(),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut options = self
+            .conn
+            .prepare("SELECT text FROM poll_option WHERE messageId = ?1 ORDER BY position")?;
+        let mut votes = self.conn.prepare(
+            "SELECT voterId, voteCount, positions FROM poll_vote WHERE messageId = ?1 ORDER BY rowid",
+        )?;
+        for poll in &mut polls {
+            poll.options = options
+                .query_map([poll.message_id], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            poll.votes = votes
+                .query_map([poll.message_id], |r| {
+                    Ok(PollVoteRow {
+                        voter_id: r.get(0)?,
+                        vote_count: r.get(1)?,
+                        positions: r
+                            .get::<_, String>(2)?
+                            .split(',')
+                            .filter_map(|p| p.parse().ok())
+                            .collect(),
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+        }
+        Ok(polls)
+    }
+
+    /// Stores a vote unless a newer one of the same person is already there.
+    pub fn put_poll_vote(&self, message_id: i64, vote: &PollVoteRow) -> Result<bool> {
+        let changed = self.conn.execute(
+            "INSERT INTO poll_vote (messageId, voterId, voteCount, positions) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (messageId, voterId) DO UPDATE
+             SET voteCount = excluded.voteCount, positions = excluded.positions
+             WHERE excluded.voteCount > poll_vote.voteCount",
+            params![
+                message_id,
+                vote.voter_id,
+                vote.vote_count,
+                join_positions(&vote.positions)
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Puts `positions` back after the own vote numbered `vote_count` could not be sent. The
+    /// number stays used, and a vote cast since then is left alone.
+    pub fn undo_own_poll_vote(
+        &self,
+        message_id: i64,
+        vote_count: u32,
+        positions: &[u32],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE poll_vote SET positions = ?1
+             WHERE messageId = ?2 AND voterId = 0 AND voteCount = ?3",
+            params![join_positions(positions), message_id, vote_count],
+        )?;
+        Ok(())
+    }
+
+    pub fn end_poll(&self, message_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE poll SET ended = 1 WHERE messageId = ?1",
+            [message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_orphan_polls(&self) -> Result<()> {
+        for table in ["poll", "poll_option", "poll_vote"] {
+            self.conn.execute(
+                &format!("DELETE FROM {table} WHERE messageId NOT IN (SELECT id FROM message)"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -1313,6 +1477,14 @@ impl<'a> ChatDao<'a> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+}
+
+fn join_positions(positions: &[u32]) -> String {
+    positions
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn row_to_attachment(r: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow> {

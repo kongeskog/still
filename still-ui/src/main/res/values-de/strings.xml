@@ -125,4 +125,25 @@
     <string name="bluetooth">Bluetooth</string>
     <string name="headset">Kopfhörer</string>
     <string name="return_to_call">Zurück zum Anruf</string>
+    <string name="choose_photo">Foto auswählen</string>
+    <string name="choose_file">Datei auswählen</string>
+    <string name="create_poll">Umfrage erstellen</string>
+    <string name="question">Frage</string>
+    <string name="option_n">Option %1$d</string>
+    <string name="multiple_answers">Mehrfachauswahl</string>
+    <string name="poll_select_one">Umfrage · Eine Option auswählen</string>
+    <string name="poll_select_several">Umfrage · Eine oder mehrere auswählen</string>
+    <string name="poll_final_results">Umfrage · Endergebnis</string>
+    <string name="end_poll">Umfrage beenden</string>
+    <string name="tap_again_to_end">Erneut tippen zum Beenden</string>
+    <string name="poll_no_votes">Keine Stimmen</string>
+    <string name="poll_view_votes">Stimmen ansehen</string>
+    <string name="poll_view_results">Ergebnisse ansehen</string>
+    <string name="poll_details">Umfragedetails</string>
+    <string name="poll_results">Umfrageergebnisse</string>
+    <string name="poll_winner">Meiste Stimmen</string>
+    <plurals name="poll_votes">
+        <item quantity="one">%1$d Stimme</item>
+        <item quantity="other">%1$d Stimmen</item>
+    </plurals>
 </resources>

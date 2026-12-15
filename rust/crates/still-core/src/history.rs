@@ -29,11 +29,14 @@ use still_store::StillStore;
 use still_store::account::{AccountDao, keys};
 use still_store::chats::{
     AttachmentRow, ChatDao, MESSAGE_KIND_NORMAL, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED,
-    MESSAGE_STATUS_READ, MESSAGE_STATUS_SENT, MessageRow, RecipientRow, ThreadRow,
+    MESSAGE_STATUS_READ, MESSAGE_STATUS_SENT, MessageRow, PollRow, PollVoteRow, RecipientRow,
+    ThreadRow,
 };
 use tokio::sync::watch;
 
 use crate::Result;
+use crate::labels::{Labels, fill};
+use crate::processor::poll_snippet;
 use crate::receive::ReceiveLoop;
 
 const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
@@ -59,6 +62,7 @@ pub async fn run_if_pending<F>(
     receive_loop: &ReceiveLoop,
     mut stop_rx: watch::Receiver<bool>,
     store: &StillStore,
+    labels: &Labels,
     mut on_progress: F,
 ) where
     F: FnMut(Option<&str>),
@@ -77,7 +81,7 @@ pub async fn run_if_pending<F>(
         return;
     };
 
-    on_progress(Some("Waiting for Signal to send history…"));
+    on_progress(Some(&labels.history_waiting));
     let (cdn, cdn_key) = match poll_for_archive(receive_loop, &mut stop_rx).await {
         PollOutcome::Archive(cdn, key) => (cdn, key),
         PollOutcome::NotOffered => {
@@ -92,7 +96,7 @@ pub async fn run_if_pending<F>(
         }
     };
 
-    on_progress(Some("Downloading history…"));
+    on_progress(Some(&labels.history_downloading));
     let raw_archive =
         match download_archive_with_retry(transport, cdn, &cdn_key, &mut stop_rx).await {
             DownloadOutcome::Archive(bytes) => {
@@ -111,12 +115,12 @@ pub async fn run_if_pending<F>(
             }
         };
 
-    on_progress(Some("Reading history…"));
+    on_progress(Some(&labels.history_reading));
     let result = match open_archive_reader(&self_aci, key_arr, &raw_archive) {
         Ok(reader) => {
             // Drop encrypted download buffer before streaming frames to keep peak RAM low.
             drop(raw_archive);
-            import_archive_reader(store, &self_aci, reader, &mut on_progress)
+            import_archive_reader(store, &self_aci, reader, labels, &mut on_progress)
         }
         Err(e) => Err(e),
     };
@@ -284,19 +288,21 @@ pub fn import_archive_bytes<F>(
     self_aci_str: &str,
     ephemeral_key: [u8; 32],
     encrypted_archive: &[u8],
+    labels: &Labels,
     on_progress: &mut F,
 ) -> Result<usize>
 where
     F: FnMut(Option<&str>),
 {
     let reader = open_archive_reader(self_aci_str, ephemeral_key, encrypted_archive)?;
-    import_archive_reader(store, self_aci_str, reader, on_progress)
+    import_archive_reader(store, self_aci_str, reader, labels, on_progress)
 }
 
 fn import_archive_reader<R, F>(
     store: &StillStore,
     self_aci_str: &str,
     mut reader: R,
+    labels: &Labels,
     on_progress: &mut F,
 ) -> Result<usize>
 where
@@ -333,7 +339,7 @@ where
                     let _ = import_chat(&dao, &c, recipients, chats, now);
                 }
                 if let Some(item) = frame.message(4)
-                    && import_chat_item(&dao, self_aci_str, &item, recipients, chats)
+                    && import_chat_item(&dao, self_aci_str, &item, recipients, chats, labels)
                         .unwrap_or(false)
                 {
                     *imported += 1;
@@ -342,7 +348,7 @@ where
             Ok(())
         })?;
         batch.clear();
-        let label = format!("Reading history… {imported} messages");
+        let label = fill(&labels.history_progress, &imported);
         on_progress(Some(&label));
         Ok(())
     };
@@ -571,6 +577,7 @@ fn import_chat_item(
     i: &RawProto,
     recipients: &HashMap<u64, Target>,
     chats: &HashMap<u64, i64>,
+    labels: &Labels,
 ) -> still_store::Result<bool> {
     let Some(&thread_id) = i.u64(1).and_then(|cid| chats.get(&cid)) else {
         return Ok(false);
@@ -593,27 +600,30 @@ fn import_chat_item(
     };
 
     let standard = i.message(11);
+    let poll = i.message(20).and_then(|p| backup_poll(&p, recipients));
     let imported_attachments = standard
         .as_ref()
         .map(extract_backup_attachments)
         .unwrap_or_default();
 
     let (body, snippet_fallback): (Option<String>, Option<String>) =
-        if let Some(std_msg) = standard.as_ref() {
+        if let Some(poll) = poll.as_ref() {
+            (Some(poll.question.clone()), None)
+        } else if let Some(std_msg) = standard.as_ref() {
             let text = std_msg
                 .message(2)
-                .and_then(|t| render_backup_text(dao, self_aci, &t));
+                .and_then(|t| render_backup_text(dao, self_aci, &t, labels));
             let media_label = std_msg.messages(3).first().map(|file| {
                 if file.u64(2) == Some(1) {
-                    "Voice note".to_owned()
+                    labels.voice_note.clone()
                 } else if file
                     .message(1)
                     .and_then(|p| p.string(4))
                     .is_some_and(|ct| ct.starts_with("image/"))
                 {
-                    "Photo".to_owned()
+                    labels.photo.clone()
                 } else {
-                    "File".to_owned()
+                    labels.file.clone()
                 }
             });
             if !imported_attachments.is_empty() {
@@ -622,21 +632,21 @@ fn import_chat_item(
                 (text.or(media_label), None)
             }
         } else if i.has(13) {
-            (Some("Sticker".to_owned()), None)
+            (Some(labels.sticker.clone()), None)
         } else if i.has(12) {
-            (Some("Contact".to_owned()), None)
+            (Some(labels.contact.clone()), None)
         } else if i.has(18) {
-            (Some("View-once media".to_owned()), None)
+            (Some(labels.view_once.clone()), None)
         } else if let Some(poll) = i.message(20) {
             (
                 Some(match poll.string(1).filter(|q| !q.trim().is_empty()) {
-                    Some(q) => format!("Poll: {q}"),
-                    None => "Poll".to_owned(),
+                    Some(q) => fill(&labels.poll_question, q),
+                    None => labels.poll.clone(),
                 }),
                 None,
             )
         } else if i.has(20) {
-            (Some("Poll".to_owned()), None)
+            (Some(labels.poll.clone()), None)
         } else {
             (None, None)
         };
@@ -662,8 +672,8 @@ fn import_chat_item(
     let quote = standard.as_ref().and_then(|s| s.message(1));
     let quote_text = quote.as_ref().map(|q| {
         q.message(3)
-            .and_then(|t| render_backup_text(dao, self_aci, &t))
-            .unwrap_or_else(|| "Attachment".to_owned())
+            .and_then(|t| render_backup_text(dao, self_aci, &t, labels))
+            .unwrap_or_else(|| labels.attachment.clone())
     });
     let quote_author_id = quote
         .as_ref()
@@ -717,16 +727,25 @@ fn import_chat_item(
         }
     }
 
+    let snippet = match poll {
+        Some(mut poll) => {
+            poll.message_id = msg_id;
+            dao.insert_poll(&poll)?;
+            poll_snippet(labels, &poll.question)
+        }
+        None => body
+            .as_deref()
+            .or(snippet_fallback.as_deref())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect(),
+    };
     let current_last = dao
         .thread(thread_id)?
         .map(|t| t.last_message_at)
         .unwrap_or(0);
     if sent_at > current_last {
-        let snippet_src = body
-            .as_deref()
-            .or(snippet_fallback.as_deref())
-            .unwrap_or("");
-        let snippet: String = snippet_src.chars().take(120).collect();
         dao.touch_thread(
             thread_id,
             sent_at,
@@ -736,6 +755,48 @@ fn import_chat_item(
     }
 
     Ok(true)
+}
+
+/// A poll with its votes; `None` when the question or the options are missing.
+fn backup_poll(p: &RawProto, recipients: &HashMap<u64, Target>) -> Option<PollRow> {
+    let question = p.string(1).filter(|q| !q.trim().is_empty())?;
+    let mut options = Vec::new();
+    let mut votes: Vec<PollVoteRow> = Vec::new();
+    for (option, position) in p.messages(3).iter().zip(0u32..) {
+        options.push(option.string(1).unwrap_or_default());
+        for vote in option.messages(2) {
+            let Some(voter) = vote.u64(1).and_then(|rid| recipients.get(&rid)) else {
+                continue;
+            };
+            let Some(voter_id) = (if voter.is_self {
+                Some(0)
+            } else {
+                voter.recipient_id
+            }) else {
+                continue;
+            };
+            let vote_count = vote.u64(2).unwrap_or(0) as u32;
+            match votes.iter_mut().find(|v| v.voter_id == voter_id) {
+                Some(known) => {
+                    known.positions.push(position);
+                    known.vote_count = known.vote_count.max(vote_count);
+                }
+                None => votes.push(PollVoteRow {
+                    voter_id,
+                    vote_count,
+                    positions: vec![position],
+                }),
+            }
+        }
+    }
+    (!options.is_empty()).then(|| PollRow {
+        message_id: 0,
+        question,
+        allow_multiple: p.u64(2) == Some(1),
+        ended: p.u64(4) == Some(1),
+        options,
+        votes,
+    })
 }
 
 fn extract_backup_attachments(std_msg: &RawProto) -> Vec<AttachmentRow> {
@@ -824,7 +885,12 @@ fn resolve_outgoing_status(out: &RawProto) -> i32 {
     })
 }
 
-fn render_backup_text(dao: &ChatDao<'_>, self_aci: &str, text: &RawProto) -> Option<String> {
+fn render_backup_text(
+    dao: &ChatDao<'_>,
+    self_aci: &str,
+    text: &RawProto,
+    labels: &Labels,
+) -> Option<String> {
     let body = text.string(1)?;
     if body.trim().is_empty() {
         return None;
@@ -850,12 +916,12 @@ fn render_backup_text(dao: &ChatDao<'_>, self_aci: &str, text: &RawProto) -> Opt
             continue;
         }
         let name = if aci_str == self_aci {
-            "you".to_owned()
+            labels.mention_you.clone()
         } else {
             dao.name_of(&aci_str)
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| "someone".to_owned())
+                .unwrap_or_else(|| labels.mention_someone.clone())
         };
         let replacement: Vec<u16> = format!("@{name}").encode_utf16().collect();
         utf16.splice(start..end, replacement);
@@ -890,6 +956,7 @@ impl HistoryImport {
         &self,
         receive_loop: &ReceiveLoop,
         stop_rx: watch::Receiver<bool>,
+        labels: &Labels,
         on_progress: F,
     ) where
         F: FnMut(Option<&str>),
@@ -899,6 +966,7 @@ impl HistoryImport {
             receive_loop,
             stop_rx,
             &self.store,
+            labels,
             on_progress,
         )
         .await;

@@ -2,7 +2,7 @@
 //! (`signal-bridge/schemas/com.kongeskog.still.bridge.db.StillDatabase/12.json`).
 //!
 //! Opening a freshly created encrypted database creates all 17 tables + indices and sets
-//! `PRAGMA user_version = 12`. Opening an existing v12 database (e.g., migrated from Room
+//! `PRAGMA user_version = 12`, plus the poll tables added later. Opening an existing v12 database (e.g., migrated from Room
 //! on the Kompakt) preserves every row and never drops or recreates tables.
 
 use rusqlite::Connection;
@@ -190,6 +190,33 @@ CREATE TABLE IF NOT EXISTS room_master_table (
 );
 "#;
 
+/// Polls, added after v12. Creating them needs no version change, so an older Still can still
+/// open the database.
+const CREATE_POLLS_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS `poll` (
+    `messageId` INTEGER NOT NULL,
+    `question` TEXT NOT NULL,
+    `allowMultiple` INTEGER NOT NULL,
+    `ended` INTEGER NOT NULL,
+    PRIMARY KEY(`messageId`)
+);
+
+CREATE TABLE IF NOT EXISTS `poll_option` (
+    `messageId` INTEGER NOT NULL,
+    `position` INTEGER NOT NULL,
+    `text` TEXT NOT NULL,
+    PRIMARY KEY(`messageId`, `position`)
+);
+
+CREATE TABLE IF NOT EXISTS `poll_vote` (
+    `messageId` INTEGER NOT NULL,
+    `voterId` INTEGER NOT NULL,
+    `voteCount` INTEGER NOT NULL,
+    `positions` TEXT NOT NULL,
+    PRIMARY KEY(`messageId`, `voterId`)
+);
+"#;
+
 /// All 17 application tables present in Still Room schema v12.
 pub const V12_TABLES: &[&str] = &[
     "key_value",
@@ -225,7 +252,6 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
                 [ROOM_V12_IDENTITY_HASH],
             )?;
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
-            Ok(())
         }
         SCHEMA_VERSION => {
             // Ensure all expected tables exist (handles migrated v12 Room DBs cleanly).
@@ -241,10 +267,13 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
                     )));
                 }
             }
-            Ok(())
         }
-        other => Err(StoreError::Schema(format!(
-            "unsupported database schema version {other} (expected 0 or {SCHEMA_VERSION})"
-        ))),
+        other => {
+            return Err(StoreError::Schema(format!(
+                "unsupported database schema version {other} (expected 0 or {SCHEMA_VERSION})"
+            )));
+        }
     }
+    conn.execute_batch(CREATE_POLLS_SQL)?;
+    Ok(())
 }

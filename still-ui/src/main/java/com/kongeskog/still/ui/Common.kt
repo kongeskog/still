@@ -1,5 +1,6 @@
 package com.kongeskog.still.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -36,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mudita.mmd.components.buttons.ButtonMMD
+import com.mudita.mmd.components.buttons.ButtonDefaultsMMD
 import com.mudita.mmd.components.buttons.OutlinedButtonMMD
 import com.mudita.mmd.components.divider.HorizontalDividerMMD
 import com.mudita.mmd.components.switcher.SwitchMMD
@@ -66,9 +69,16 @@ object Icons {
     val More = lineIcon("More") { listOf(5f, 12f, 19f).forEach { circle(it, 12f, 2f) } }
     val Send = lineIcon("Send") { moveTo(3f, 4f); lineTo(21f, 12f); lineTo(3f, 20f); lineTo(6f, 12f); close(); moveTo(6f, 12f); lineTo(13f, 12f) }
     val Plus = lineIcon("New") { moveTo(12f, 5f); lineTo(12f, 19f); moveTo(5f, 12f); lineTo(19f, 12f) }
+    val PlusCircle = lineIcon("Attach") { circle(12f, 12f, 9.25f); moveTo(12f, 7.75f); lineTo(12f, 16.25f); moveTo(7.75f, 12f); lineTo(16.25f, 12f) }
+    val Choice = lineIcon("Not selected") { circle(12f, 12f, 9.25f) }
+    val Chosen = lineIcon("Selected") { circle(12f, 12f, 9.25f); moveTo(7.5f, 12.25f); lineTo(10.75f, 15.5f); lineTo(16.5f, 8.75f) }
     val Chevron = lineIcon("Open") { moveTo(9f, 5f); lineTo(16f, 12f); lineTo(9f, 19f) }
     val HideKeyboard = lineIcon("Hide keyboard") { moveTo(6f, 9f); lineTo(12f, 15f); lineTo(18f, 9f) }
     val Close = lineIcon("Close") { moveTo(6f, 6f); lineTo(18f, 18f); moveTo(18f, 6f); lineTo(6f, 18f) }
+    val Star = lineIcon("Star") {
+        moveTo(12f, 3f); lineTo(14.35f, 9.26f); lineTo(21.04f, 9.56f); lineTo(15.8f, 13.74f); lineTo(17.58f, 20.19f)
+        lineTo(12f, 16.5f); lineTo(6.42f, 20.19f); lineTo(8.2f, 13.74f); lineTo(2.96f, 9.56f); lineTo(9.65f, 9.26f); close()
+    }
     val Check = lineIcon("Selected") { moveTo(5f, 12f); lineTo(10f, 17f); lineTo(19f, 7f) }
     val Settings = lineIcon("Settings") {
         listOf(6f to 15f, 12f to 7f, 18f to 13f).forEach { (y, knob) ->
@@ -240,9 +250,20 @@ fun SwitchRow(title: String, checked: Boolean, onChange: (Boolean) -> Unit) =
 fun ChoiceRow(title: String, selected: Boolean, onClick: () -> Unit) =
     ListRow(title, bold = selected, onClick = onClick) { if (selected) Icon(Icons.Check, stringResource(R.string.selected), Modifier.size(26.dp)) }
 
+/**
+ * The main action of a screen: filled once it can be taken, an outline until then. MMD greys out a
+ * button that is not ready, and the panel can only show grey as a pattern of dots.
+ */
 @Composable
 fun PrimaryButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
-    ButtonMMD(onClick, modifier.height(56.dp), enabled) {
+    ButtonMMD(
+        onClick, modifier.height(56.dp), enabled,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Color.Black, contentColor = Color.White,
+            disabledContainerColor = Color.White, disabledContentColor = Color.Black,
+        ),
+        border = BorderStroke(ButtonDefaultsMMD.borderWidth, Color.Black),
+    ) {
         TextMMD(text, style = MaterialTheme.typography.titleMedium, maxLines = 1)
     }
 }

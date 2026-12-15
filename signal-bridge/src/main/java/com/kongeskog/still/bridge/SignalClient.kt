@@ -1,6 +1,8 @@
 package com.kongeskog.still.bridge
 
+import android.content.ComponentCallbacks
 import android.content.Context
+import android.content.res.Configuration
 import android.util.Log
 import com.kongeskog.still.bridge.rust.FfiAttachmentKind
 import com.kongeskog.still.bridge.rust.FfiChatMessage
@@ -10,6 +12,7 @@ import com.kongeskog.still.bridge.rust.FfiLinkDeviceOutcome
 import com.kongeskog.still.bridge.rust.FfiLinkState
 import com.kongeskog.still.bridge.rust.FfiMessageNotification
 import com.kongeskog.still.bridge.rust.FfiSettings
+import com.kongeskog.still.bridge.rust.FfiLabels
 import com.kongeskog.still.bridge.rust.FfiThreadSummary
 import com.kongeskog.still.bridge.rust.StillCore
 import com.kongeskog.still.bridge.rust.librariesUpdated as rustLibrariesUpdated
@@ -103,9 +106,16 @@ data class ChatMessage(
     /** The emoji people reacted with, space separated. */
     val reactions: String? = null,
     val attachments: List<ChatAttachment> = emptyList(),
+    /** Set on a poll, whose question is the [body]. */
+    val poll: ChatPoll? = null,
     /** A line of news in the timeline (a missed call, a group change), not something anyone wrote. */
     val isEvent: Boolean = false,
 )
+
+/** One option of a poll; [chosen] is whether this account voted for it. */
+data class PollOption(val text: String, val votes: Int, val chosen: Boolean)
+
+data class ChatPoll(val options: List<PollOption>, val allowMultiple: Boolean, val ended: Boolean)
 
 enum class AttachmentKind { Photo, Voice, File }
 
@@ -198,11 +208,11 @@ class SignalClient private constructor(private val context: Context) {
                 )
                 Preview.NameOnly -> Notifier.message(
                     context, notification.threadId, notification.title, notification.sender,
-                    notification.isGroup, "New message", notification.timeMs,
+                    notification.isGroup, context.getString(R.string.new_message), notification.timeMs,
                 )
                 Preview.Nothing -> Notifier.message(
                     context, notification.threadId, "Still", "Still",
-                    false, "New message", notification.timeMs,
+                    false, context.getString(R.string.new_message), notification.timeMs,
                 )
             }
         }
@@ -292,9 +302,80 @@ class SignalClient private constructor(private val context: Context) {
                         power = power,
                         events = eventCallback,
                     )
-                }.also { coreInstance = it }
+                }.also {
+                    it.setLabels(labels())
+                    coreInstance = it
+                }
             }
         }
+    }
+
+    /** The core's text in the phone's language; `{}` is where it puts a value. */
+    private fun labels() = FfiLabels(
+        unnamedGroup = context.getString(R.string.label_unnamed_group),
+        noteToSelf = context.getString(R.string.label_note_to_self),
+        unknownContact = context.getString(R.string.label_unknown_contact),
+        unknown = context.getString(R.string.label_unknown),
+        you = context.getString(R.string.label_you),
+        mentionYou = context.getString(R.string.label_mention_you),
+        mentionSomeone = context.getString(R.string.label_mention_someone),
+        photo = context.getString(R.string.label_photo),
+        voiceNote = context.getString(R.string.label_voice_note),
+        file = context.getString(R.string.label_file),
+        attachment = context.getString(R.string.label_attachment),
+        sticker = context.getString(R.string.label_sticker),
+        contact = context.getString(R.string.label_contact),
+        payment = context.getString(R.string.label_payment),
+        badge = context.getString(R.string.label_badge),
+        viewOnce = context.getString(R.string.label_view_once),
+        viewOnceUnsupported = context.getString(R.string.label_view_once_unsupported),
+        poll = context.getString(R.string.label_poll),
+        pollUnsupported = context.getString(R.string.label_poll_unsupported),
+        pollQuestion = context.getString(R.string.label_poll_question, "{}"),
+        pollEnded = context.getString(R.string.label_poll_ended, "{}"),
+        voiceCall = context.getString(R.string.label_voice_call),
+        videoCall = context.getString(R.string.label_video_call),
+        groupUpdated = context.getString(R.string.label_group_updated),
+        groupCallStarted = context.getString(R.string.label_group_call_started),
+        leftGroup = context.getString(R.string.label_left_group),
+        timerOff = context.getString(R.string.label_timer_off),
+        timerSet = context.getString(R.string.label_timer_set, "{}"),
+        weeks = context.getString(R.string.label_weeks, "{}"),
+        days = context.getString(R.string.label_days, "{}"),
+        hours = context.getString(R.string.label_hours, "{}"),
+        minutes = context.getString(R.string.label_minutes, "{}"),
+        seconds = context.getString(R.string.label_seconds, "{}"),
+        historyWaiting = context.getString(R.string.label_history_waiting),
+        historyDownloading = context.getString(R.string.label_history_downloading),
+        historyReading = context.getString(R.string.label_history_reading),
+        historyProgress = context.getString(R.string.label_history_progress, "{}"),
+    )
+
+    private var labelLocales = context.resources.configuration.locales
+
+    init {
+        context.registerComponentCallbacks(object : ComponentCallbacks {
+            override fun onConfigurationChanged(newConfig: Configuration) {
+                if (newConfig.locales == labelLocales) return
+                labelLocales = newConfig.locales
+                coreInstance?.setLabels(labels())
+                dbVersion.update { it + 1 }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() = Unit
+        })
+    }
+
+    /** [connection] in the phone's language; the core reports its states in English. */
+    fun connectionText(state: String): String = when (state) {
+        "Connected" -> context.getString(R.string.connected)
+        "Connecting…" -> context.getString(R.string.connecting)
+        "Not connected" -> context.getString(R.string.not_connected)
+        "Signed out by Signal. Link again." -> context.getString(R.string.signed_out)
+        "Signal no longer accepts this version. Still needs updating." ->
+            context.getString(R.string.signal_version_unsupported)
+        else -> state
     }
 
     /** Reads the stored account and, if linked, starts receiving. Returns true if linked. */
@@ -517,6 +598,13 @@ class SignalClient private constructor(private val context: Context) {
             .catch { Log.w("StillClient", "Message query failed: ${it.javaClass.simpleName}") }
             .flowOn(Dispatchers.IO)
 
+    /** Who chose each option of a poll, by name, in the order of its options; updated as votes come in. */
+    fun pollVoters(messageId: Long): Flow<List<List<String>>> =
+        dbVersion.map { core().pollVoters(messageId).map { it.names } }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Poll voters query failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
+
     // --- Attachments ---
 
     /** Decrypts an encrypted `.stla` attachment directly into RAM (or reads legacy plaintext). */
@@ -652,6 +740,21 @@ class SignalClient private constructor(private val context: Context) {
         scope.launch(Dispatchers.IO) { core().sendText(threadId, text, replyTo) }
     }
 
+    /** Queues a poll. [options] holds 2 to 10 entries; they and the question may be 100 characters long. */
+    fun enqueuePoll(threadId: Long, question: String, options: List<String>, allowMultiple: Boolean) {
+        scope.launch(Dispatchers.IO) { core().sendPoll(threadId, question, options, allowMultiple) }
+    }
+
+    /** Votes for the option at [position], or takes that vote back. */
+    fun vote(messageId: Long, position: Int) {
+        scope.launch(Dispatchers.IO) { core().vote(messageId, position.toUInt()) }
+    }
+
+    /** Ends one of our own polls for everyone. */
+    fun endPoll(messageId: Long) {
+        scope.launch(Dispatchers.IO) { core().endPoll(messageId) }
+    }
+
     fun retry(messageId: Long, threadId: Long) {
         scope.launch(Dispatchers.IO) { core().retryMessage(messageId, threadId) }
     }
@@ -716,6 +819,9 @@ class SignalClient private constructor(private val context: Context) {
                 size = a.size,
                 contentType = a.contentType,
             )
+        },
+        poll = poll?.let { p ->
+            ChatPoll(p.options.map { PollOption(it.text, it.votes, it.chosen) }, p.allowMultiple, p.ended)
         },
         isEvent = isEvent,
     )

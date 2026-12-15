@@ -125,4 +125,25 @@
     <string name="bluetooth">Bluetooth</string>
     <string name="headset">Headset</string>
     <string name="return_to_call">Return to call</string>
+    <string name="choose_photo">Choose photo</string>
+    <string name="choose_file">Choose file</string>
+    <string name="create_poll">Create poll</string>
+    <string name="question">Question</string>
+    <string name="option_n">Option %1$d</string>
+    <string name="multiple_answers">Multiple answers</string>
+    <string name="poll_select_one">Poll · Select one</string>
+    <string name="poll_select_several">Poll · Select one or more</string>
+    <string name="poll_final_results">Poll · Final results</string>
+    <string name="end_poll">End poll</string>
+    <string name="tap_again_to_end">Tap again to end</string>
+    <string name="poll_no_votes">No votes</string>
+    <string name="poll_view_votes">View votes</string>
+    <string name="poll_view_results">View results</string>
+    <string name="poll_details">Poll details</string>
+    <string name="poll_results">Poll results</string>
+    <string name="poll_winner">Most votes</string>
+    <plurals name="poll_votes">
+        <item quantity="one">%1$d vote</item>
+        <item quantity="other">%1$d votes</item>
+    </plurals>
 </resources>

@@ -33,6 +33,7 @@ Taken on an emulator with made-up conversations, in greyscale as the Kompakt sho
 - Replies, reactions, editing and deleting sent messages
 - Disappearing messages, including changing the timer
 - Photos, files and voice notes, both ways
+- Polls: create them in groups, vote, see the results, end your own
 - Voice calls, one to one (no video, no group calls)
 - Groups: create, rename, add and remove members, leave
 - Notifications, typing indicators, read receipts

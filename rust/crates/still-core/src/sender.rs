@@ -32,8 +32,8 @@ use still_signal::proto::signalservice::{
 };
 use still_store::account::{AccountDao, keys};
 use still_store::chats::{
-    ChatDao, MESSAGE_STATUS_FAILED, MESSAGE_STATUS_SENT, MessageRow, SendLogRow, ThreadRow,
-    UnreadRow,
+    ChatDao, MESSAGE_STATUS_FAILED, MESSAGE_STATUS_SENDING, MESSAGE_STATUS_SENT, MessageRow,
+    PollRow, PollVoteRow, SendLogRow, ThreadRow, UnreadRow,
 };
 use still_store::{AccountKind, StillStore};
 use tokio::sync::Mutex;
@@ -225,17 +225,18 @@ impl SendQueue {
         row: &MessageRow,
     ) -> Result<DataMessage> {
         let mut dm = self.base_data_message(row.sent_at as u64, row.expires_in.max(0) as u32)?;
-        dm.body = row.body.clone();
 
-        let (files, quote_author_aci) = self.store.with_conn(|conn| {
+        let (files, quote_author_aci, poll) = self.store.with_conn(|conn| {
             let dao = ChatDao::new(conn);
             let files = dao.attachments_of(row.id)?;
             let quote_aci = match row.quote_author_id {
                 Some(rid) => dao.recipient(rid)?.and_then(|r| r.aci),
                 None => None,
             };
-            Ok((files, quote_aci))
+            Ok((files, quote_aci, dao.poll(row.id)?))
         })?;
+
+        set_text_or_poll(&mut dm, row.body.clone(), poll);
 
         for file in files {
             let ptr = self
@@ -325,8 +326,8 @@ impl SendQueue {
 
         let sent_ts = dm.timestamp.unwrap_or_else(|| now_millis() as u64);
         let content = wrap_data_or_edit(dm.take_or_clone(), edit_of);
-        let outcome = self
-            .send_to_recipient(
+        let (outcome, sealed) = self
+            .send_to_recipient_sealed(
                 auth_ws, unauth_ws, target_aci, sent_ts, &content, false, true,
             )
             .await;
@@ -335,7 +336,13 @@ impl SendQueue {
             self.record_send_log(&target_aci.service_id_string(), sent_ts, &content, None);
             // Mirror to our own other devices (best-effort SentTranscript sync).
             let _ = self
-                .send_sent_transcript_sync(auth_ws, Some(target_aci), dm, edit_of)
+                .send_sent_transcript_sync(
+                    auth_ws,
+                    Some(target_aci),
+                    &[(target_aci, sealed)],
+                    dm,
+                    edit_of,
+                )
                 .await;
         }
         outcome
@@ -392,16 +399,16 @@ impl SendQueue {
 
         let sent_ts = dm.timestamp.unwrap_or_else(|| now_millis() as u64);
         let content = wrap_data_or_edit(dm.clone(), edit_of);
-        let mut sent_count = 0usize;
+        let mut delivered = Vec::with_capacity(recipients.len());
         let mut all_retryable = true;
 
         for aci in &recipients {
             match self
-                .send_to_recipient(auth_ws, unauth_ws, *aci, sent_ts, &content, false, true)
+                .send_to_recipient_sealed(auth_ws, unauth_ws, *aci, sent_ts, &content, false, true)
                 .await
             {
-                SendAttempt::Sent => {
-                    sent_count += 1;
+                (SendAttempt::Sent, sealed) => {
+                    delivered.push((*aci, sealed));
                     all_retryable = false;
                     self.record_send_log(
                         &aci.service_id_string(),
@@ -410,20 +417,21 @@ impl SendQueue {
                         group_id.as_deref(),
                     );
                 }
-                SendAttempt::RetryLater => {}
-                SendAttempt::Failed => {
+                (SendAttempt::RetryLater, _) => {}
+                (SendAttempt::Failed, _) => {
                     all_retryable = false;
                 }
             }
         }
 
         log::info!(
-            "Group message: {sent_count} of {} members reached",
+            "Group message: {} of {} members reached",
+            delivered.len(),
             recipients.len()
         );
-        if sent_count > 0 {
+        if !delivered.is_empty() {
             let _ = self
-                .send_sent_transcript_sync(auth_ws, None, dm, edit_of)
+                .send_sent_transcript_sync(auth_ws, None, &delivered, dm, edit_of)
                 .await;
             SendAttempt::Sent
         } else if all_retryable {
@@ -439,14 +447,18 @@ impl SendQueue {
         dm: DataMessage,
         edit_of: Option<u64>,
     ) -> SendAttempt {
-        self.send_sent_transcript_sync(auth_ws, Some(self.self_aci), dm, edit_of)
+        self.send_sent_transcript_sync(auth_ws, Some(self.self_aci), &[], dm, edit_of)
             .await
     }
 
+    /// Tells our other devices about a message sent here. `delivered` lists who got it and
+    /// whether by Sealed Sender: Signal Desktop takes a reaction, poll vote or receipt for
+    /// a message only from someone listed there.
     async fn send_sent_transcript_sync(
         &self,
         auth_ws: &ChatConnection,
         destination: Option<Aci>,
+        delivered: &[(Aci, bool)],
         dm: DataMessage,
         edit_of: Option<u64>,
     ) -> SendAttempt {
@@ -475,6 +487,17 @@ impl SendQueue {
             timestamp: Some(ts),
             message,
             expiration_start_timestamp: exp_start,
+            unidentified_status: delivered
+                .iter()
+                .map(
+                    |&(aci, sealed)| sync_message::sent::UnidentifiedDeliveryStatus {
+                        destination_service_id: Some(aci.service_id_string()),
+                        destination_service_id_binary: Some(aci.service_id_binary()),
+                        unidentified: Some(sealed),
+                        ..Default::default()
+                    },
+                )
+                .collect(),
             edit_message,
             ..Default::default()
         };
@@ -539,6 +562,99 @@ impl SendQueue {
             .deliver(auth_ws, unauth_ws, &thread, dm, None, None, &[])
             .await;
         Ok(())
+    }
+
+    /// Chooses or drops one option of a poll and tells the conversation. `on_stored` runs once the
+    /// vote is in the database, before it is sent; a vote that reaches nobody is put back.
+    pub async fn vote(
+        &self,
+        auth_ws: &ChatConnection,
+        unauth_ws: Option<&ChatConnection>,
+        message_id: i64,
+        position: u32,
+        on_stored: impl FnOnce(),
+    ) -> Result<()> {
+        let info = self.store.transaction(|conn| {
+            let dao = ChatDao::new(conn);
+            let (Some(target), Some(poll)) = (dao.message(message_id)?, dao.poll(message_id)?)
+            else {
+                return Ok(None);
+            };
+            // Nobody else has a poll of ours that has not gone out yet.
+            if matches!(
+                target.status,
+                MESSAGE_STATUS_SENDING | MESSAGE_STATUS_FAILED
+            ) {
+                return Ok(None);
+            }
+            let Some(thread) = dao.thread(target.thread_id)? else {
+                return Ok(None);
+            };
+            let author_aci = match target.sender_id {
+                Some(rid) => dao.recipient(rid)?.and_then(|r| r.aci),
+                None => Some(self.self_aci.service_id_string()),
+            };
+            let Some(author) = parse_aci(author_aci.as_deref(), None) else {
+                return Ok(None);
+            };
+            let (before, count) = poll
+                .own_vote()
+                .map(|v| (v.positions.clone(), v.vote_count))
+                .unwrap_or_default();
+            let positions = toggled(&before, position, poll.allow_multiple);
+            if !poll.accepts(&positions) {
+                return Ok(None);
+            }
+            let vote = PollVoteRow {
+                voter_id: 0,
+                vote_count: count.saturating_add(1),
+                positions,
+            };
+            dao.put_poll_vote(message_id, &vote)?;
+            Ok(Some((thread, target.sent_at, author, before, vote)))
+        })?;
+        let Some((thread, target_ts, author, before, vote)) = info else {
+            return Ok(());
+        };
+        on_stored();
+
+        let mut dm =
+            self.base_data_message(now_millis() as u64, thread.expire_timer.max(0) as u32)?;
+        dm.poll_vote = Some(data_message::PollVote {
+            target_author_aci_binary: Some(author.service_id_binary()),
+            target_sent_timestamp: Some(target_ts as u64),
+            option_indexes: vote.positions,
+            vote_count: Some(vote.vote_count),
+        });
+        let outcome = self
+            .deliver(auth_ws, unauth_ws, &thread, dm, None, None, &[])
+            .await;
+        if outcome != SendAttempt::Sent {
+            self.store.with_conn(|conn| {
+                ChatDao::new(conn).undo_own_poll_vote(message_id, vote.vote_count, &before)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Ends one of our own polls. Returns `Ok(true)` only when Signal accepted it.
+    pub async fn end_poll(
+        &self,
+        auth_ws: &ChatConnection,
+        unauth_ws: Option<&ChatConnection>,
+        thread: &ThreadRow,
+        target_sent_at: i64,
+        ended_at_ms: i64,
+    ) -> Result<bool> {
+        let mut dm =
+            self.base_data_message(ended_at_ms as u64, thread.expire_timer.max(0) as u32)?;
+        dm.poll_terminate = Some(data_message::PollTerminate {
+            target_sent_timestamp: Some(target_sent_at as u64),
+        });
+        let outcome = self
+            .deliver(auth_ws, unauth_ws, thread, dm, None, None, &[])
+            .await;
+        Ok(outcome == SendAttempt::Sent)
     }
 
     /// Sends a delete-for-everyone command for one of our own messages.
@@ -983,6 +1099,7 @@ impl SendQueue {
                 },
                 false,
                 false,
+                &mut false,
             )
             .await;
         log::info!(
@@ -1106,17 +1223,46 @@ impl SendQueue {
         online_only: bool,
         urgent: bool,
     ) -> SendAttempt {
-        let padded = add_padding(&content.encode_to_vec());
-        self.send_payload_to_recipient(
+        self.send_to_recipient_sealed(
             auth_ws,
             unauth_ws,
             target_aci,
             timestamp_ms,
-            &RecipientPayload::Encrypted { padded: &padded },
+            content,
             online_only,
             urgent,
         )
         .await
+        .0
+    }
+
+    /// Like [`Self::send_to_recipient`], and also says whether it went by Sealed Sender.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_to_recipient_sealed(
+        &self,
+        auth_ws: &ChatConnection,
+        unauth_ws: Option<&ChatConnection>,
+        target_aci: Aci,
+        timestamp_ms: u64,
+        content: &Content,
+        online_only: bool,
+        urgent: bool,
+    ) -> (SendAttempt, bool) {
+        let padded = add_padding(&content.encode_to_vec());
+        let mut sealed = false;
+        let attempt = self
+            .send_payload_to_recipient(
+                auth_ws,
+                unauth_ws,
+                target_aci,
+                timestamp_ms,
+                &RecipientPayload::Encrypted { padded: &padded },
+                online_only,
+                urgent,
+                &mut sealed,
+            )
+            .await;
+        (attempt, sealed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1129,6 +1275,7 @@ impl SendQueue {
         payload: &RecipientPayload<'_>,
         online_only: bool,
         urgent: bool,
+        sealed: &mut bool,
     ) -> SendAttempt {
         let target_str = target_aci.service_id_string();
         let target_sid = ServiceId::Aci(target_aci);
@@ -1258,7 +1405,10 @@ impl SendQueue {
                 };
 
             match outcome {
-                SendApiOutcome::Accepted => return SendAttempt::Sent,
+                SendApiOutcome::Accepted => {
+                    *sealed = try_sealed.is_some();
+                    return SendAttempt::Sent;
+                }
                 SendApiOutcome::SealedUnauthorized => {
                     // Retry unsealed over the authenticated socket.
                     log::info!("Sealed sender rejected (401); retrying unsealed");
@@ -1989,6 +2139,20 @@ enum SessionSetupError {
     Fatal,
 }
 
+/// The chosen options after a tap on `position`.
+fn toggled(chosen: &[u32], position: u32, allow_multiple: bool) -> Vec<u32> {
+    if chosen.contains(&position) {
+        return chosen.iter().copied().filter(|&p| p != position).collect();
+    }
+    if !allow_multiple {
+        return vec![position];
+    }
+    let mut next = chosen.to_vec();
+    next.push(position);
+    next.sort_unstable();
+    next
+}
+
 fn setup_err_kind(err: &SessionSetupError) -> &'static str {
     match err {
         SessionSetupError::UntrustedIdentity(_) => "untrusted_identity",
@@ -2042,5 +2206,60 @@ fn wrap_data_or_edit(dm: DataMessage, edit_of: Option<u64>) -> Content {
             content: Some(content::Content::DataMessage(dm)),
             ..Default::default()
         },
+    }
+}
+
+/// Official clients show a poll that also carries a body as plain text, so it only gets its question.
+fn set_text_or_poll(dm: &mut DataMessage, body: Option<String>, poll: Option<PollRow>) {
+    let Some(poll) = poll else {
+        dm.body = body;
+        return;
+    };
+    dm.poll_create = Some(data_message::PollCreate {
+        question: Some(poll.question),
+        allow_multiple: Some(poll.allow_multiple),
+        options: poll.options,
+    });
+    dm.required_protocol_version = Some(data_message::ProtocolVersion::Polls as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poll_goes_out_without_a_body() {
+        let mut dm = DataMessage::default();
+        set_text_or_poll(
+            &mut dm,
+            Some("When?".into()),
+            Some(PollRow {
+                message_id: 1,
+                question: "When?".into(),
+                allow_multiple: false,
+                ended: false,
+                options: vec!["Friday".into(), "Saturday".into()],
+                votes: Vec::new(),
+            }),
+        );
+        assert_eq!(dm.body, None);
+        assert_eq!(dm.required_protocol_version, Some(8));
+        let poll = dm.poll_create.expect("poll");
+        assert_eq!(poll.question.as_deref(), Some("When?"));
+        assert_eq!(poll.options, ["Friday", "Saturday"]);
+
+        let mut dm = DataMessage::default();
+        set_text_or_poll(&mut dm, Some("Hi".into()), None);
+        assert_eq!(dm.body.as_deref(), Some("Hi"));
+        assert!(dm.poll_create.is_none() && dm.required_protocol_version.is_none());
+    }
+
+    #[test]
+    fn a_tap_on_a_poll_option_chooses_replaces_or_drops_it() {
+        assert_eq!(toggled(&[], 1, false), [1]);
+        assert_eq!(toggled(&[1], 2, false), [2]);
+        assert!(toggled(&[2], 2, false).is_empty());
+        assert_eq!(toggled(&[2], 0, true), [0, 2]);
+        assert_eq!(toggled(&[0, 2], 0, true), [2]);
     }
 }

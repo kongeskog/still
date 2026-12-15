@@ -20,7 +20,7 @@ use still_signal::env::LIBRARIES_UPDATED;
 use still_signal::proto::signalservice::{CallMessage, call_message};
 use still_signal::transport::SignalTransport;
 use still_store::account::{AccountDao, keys};
-use still_store::chats::{AttachmentRow, ChatDao, ThreadListRow};
+use still_store::chats::{AttachmentRow, ChatDao, MessageRow, PollRow, ThreadListRow, ThreadRow};
 use still_store::{
     AccountKind, DB_KEY_LEN, StillStore, is_plaintext_sqlite, migrate_plaintext_to_encrypted,
 };
@@ -36,12 +36,13 @@ use crate::calls::{
 };
 use crate::directory::Directory;
 use crate::history;
+use crate::labels::{Labels, SharedLabels};
 use crate::linking;
 use crate::platform::{
     ConnectionState, EventSink, IncomingCallSignaling, LinkState, NewMessage, PlatformPower,
 };
 use crate::prekeys::PreKeyManager;
-use crate::processor::EnvelopeProcessor;
+use crate::processor::{EnvelopeProcessor, stored_snippet};
 use crate::receive::ReceiveLoop;
 use crate::registration;
 use crate::sender::SendQueue;
@@ -140,6 +141,22 @@ pub struct ChatAttachment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPollOption {
+    pub text: String,
+    pub votes: i32,
+    /// Whether this account chose it.
+    pub chosen: bool,
+}
+
+/// A poll; the question is the body of its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatPoll {
+    pub allow_multiple: bool,
+    pub ended: bool,
+    pub options: Vec<ChatPollOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: i64,
     pub outgoing: bool,
@@ -152,6 +169,7 @@ pub struct ChatMessage {
     pub quote: Option<String>,
     pub reactions: Option<String>,
     pub attachments: Vec<ChatAttachment>,
+    pub poll: Option<ChatPoll>,
     pub is_event: bool,
 }
 
@@ -266,6 +284,7 @@ pub struct StillEngine {
     legacy_db_pending_purge: Arc<StdMutex<Option<PathBuf>>>,
     power: Arc<dyn PlatformPower>,
     events: Arc<dyn EngineEventSink>,
+    labels: Arc<SharedLabels>,
     runtime: Runtime,
     session: StdMutex<Option<Arc<RunningSession>>>,
     link_task: StdMutex<Option<JoinHandle<()>>>,
@@ -331,11 +350,17 @@ impl StillEngine {
             legacy_db_pending_purge: Arc::new(StdMutex::new(legacy_pending)),
             power,
             events,
+            labels: Arc::default(),
             runtime,
             session: StdMutex::new(None),
             link_task: StdMutex::new(None),
             link_other_cancel: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Replaces the user-facing text with the platform's translations.
+    pub fn set_labels(&self, labels: Labels) {
+        self.labels.set(labels);
     }
 
     /// Removes the migrated plaintext `still.db` (`-wal`, `-shm`, `-journal`) and encrypts any
@@ -442,6 +467,7 @@ impl StillEngine {
             transport: Arc::clone(&self.transport),
             attachments_dir: self.attachments_dir.clone(),
             events: Arc::clone(&self.events),
+            labels: Arc::clone(&self.labels),
             runtime_handle: self.runtime.handle().clone(),
             session_slot: Arc::clone(&bridge_slot),
             legacy_db_pending_purge: Arc::clone(&self.legacy_db_pending_purge),
@@ -453,6 +479,7 @@ impl StillEngine {
             self.store.clone(),
             info.aci.clone(),
             bridge.clone(),
+            Arc::clone(&self.labels),
         ));
         let receive_loop = Arc::new(ReceiveLoop::from_store(
             Arc::clone(&self.transport),
@@ -552,6 +579,7 @@ impl StillEngine {
             let store = self.store.clone();
             let sess = Arc::clone(&session);
             let events = Arc::clone(&self.events);
+            let labels = Arc::clone(&self.labels);
             let mut rx = stop_rx.clone();
             self.runtime.spawn(async move {
                 loop {
@@ -572,16 +600,10 @@ impl StillEngine {
                         let _ = store.transaction(|conn| {
                             let dao = ChatDao::new(conn);
                             for tid in &expired_threads {
-                                let last = dao.last_message(*tid)?;
-                                let snippet = last.as_ref().and_then(|m| {
-                                    m.body
-                                        .as_deref()
-                                        .map(|b| b.chars().take(120).collect::<String>())
-                                        .or_else(|| {
-                                            (m.attachment_count > 0)
-                                                .then(|| "Attachment".to_owned())
-                                        })
-                                });
+                                let snippet = match dao.last_message(*tid)? {
+                                    Some(m) => Some(stored_snippet(&dao, &labels.get(), &m)?),
+                                    None => None,
+                                };
                                 dao.set_snippet(*tid, snippet.as_deref())?;
                             }
                             Ok(())
@@ -610,6 +632,7 @@ impl StillEngine {
             let transport = Arc::clone(&self.transport);
             let sess = Arc::clone(&session);
             let events = Arc::clone(&self.events);
+            let labels = self.labels.get();
             let rx = stop_rx.clone();
             self.runtime.spawn(async move {
                 let has_pending = store
@@ -622,10 +645,17 @@ impl StillEngine {
                 if !has_pending {
                     return;
                 }
-                history::run_if_pending(&transport, &sess.receive_loop, rx, &store, |status| {
-                    events.on_history_status(status.map(ToOwned::to_owned));
-                    events.on_data_changed();
-                })
+                history::run_if_pending(
+                    &transport,
+                    &sess.receive_loop,
+                    rx,
+                    &store,
+                    &labels,
+                    |status| {
+                        events.on_history_status(status.map(ToOwned::to_owned));
+                        events.on_data_changed();
+                    },
+                )
                 .await;
                 if let Some(auth_ws) = sess.receive_loop.active_connection().await {
                     sess.directory.refresh(&auth_ws).await;
@@ -668,6 +698,7 @@ impl StillEngine {
             self.store.clone(),
             aci,
             Arc::new(crate::platform::NoopEventSink),
+            Arc::clone(&self.labels),
         )))
     }
 
@@ -718,7 +749,7 @@ impl StillEngine {
         })?;
         Ok(rows
             .into_iter()
-            .map(|r| map_thread_summary(r, self_aci.as_deref()))
+            .map(|r| map_thread_summary(r, self_aci.as_deref(), &self.labels.get()))
             .collect())
     }
 
@@ -732,7 +763,7 @@ impl StillEngine {
             let row = ChatDao::new(conn).thread_summary(id)?;
             Ok((aci, row))
         })?;
-        Ok(row.map(|r| map_thread_summary(r, self_aci.as_deref())))
+        Ok(row.map(|r| map_thread_summary(r, self_aci.as_deref(), &self.labels.get())))
     }
 
     pub fn contacts(&self) -> Result<Vec<Contact>> {
@@ -757,6 +788,7 @@ impl StillEngine {
     }
 
     pub fn group_members(&self, thread_id: i64) -> Result<Vec<Member>> {
+        let labels = self.labels.get();
         let rows = self
             .store
             .with_conn(|c| ChatDao::new(c).group_members(thread_id))?;
@@ -764,19 +796,23 @@ impl StillEngine {
             .into_iter()
             .map(|r| Member {
                 id: r.id,
-                name: r.name.or(r.e164).unwrap_or_else(|| "Unknown".to_owned()),
+                name: r.name.or(r.e164).unwrap_or_else(|| labels.unknown.clone()),
             })
             .collect())
     }
 
     pub fn messages(&self, thread_id: i64, limit: i32) -> Result<Vec<ChatMessage>> {
-        let (self_aci, rows, files) = self.store.with_conn(|conn| {
+        let labels = self.labels.get();
+        let (self_aci, rows, files, polls) = self.store.with_conn(|conn| {
             let aci = AccountDao::new(conn).aci()?;
             let dao = ChatDao::new(conn);
             let rows = dao.messages(thread_id, limit.max(1) as i64)?;
             let files = dao.attachments_for_thread(thread_id)?;
-            Ok((aci, rows, files))
+            let polls = dao.polls_for_thread(thread_id)?;
+            Ok((aci, rows, files, polls))
         })?;
+        let mut polls: std::collections::HashMap<i64, ChatPoll> =
+            polls.iter().map(|p| (p.message_id, map_poll(p))).collect();
 
         let mut by_msg: std::collections::HashMap<i64, Vec<ChatAttachment>> =
             std::collections::HashMap::new();
@@ -789,9 +825,9 @@ impl StillEngine {
                 AttachmentKind::File
             };
             let default_name = match kind {
-                AttachmentKind::Photo => "Photo",
-                AttachmentKind::Voice => "Voice",
-                AttachmentKind::File => "File",
+                AttachmentKind::Photo => &labels.photo,
+                AttachmentKind::Voice => &labels.voice_note,
+                AttachmentKind::File => &labels.file,
             };
             by_msg
                 .entry(f.message_id)
@@ -816,16 +852,16 @@ impl StillEngine {
                     Some(
                         row.sender_name
                             .or(row.sender_e164)
-                            .unwrap_or_else(|| "Unknown".to_owned()),
+                            .unwrap_or_else(|| labels.unknown.clone()),
                     )
                 };
                 let quote = row.quote_text.map(|qt| {
                     let author = if row.quote_author_aci.as_deref() == self_aci.as_deref()
                         && self_aci.is_some()
                     {
-                        "You"
+                        labels.you.as_str()
                     } else {
-                        row.quote_author_name.as_deref().unwrap_or("Unknown")
+                        row.quote_author_name.as_deref().unwrap_or(&labels.unknown)
                     };
                     format!("{author}: {qt}")
                 });
@@ -841,6 +877,7 @@ impl StillEngine {
                     quote,
                     reactions: row.reactions,
                     attachments,
+                    poll: polls.remove(&row.id),
                     is_event: row.kind == 1,
                 }
             })
@@ -849,6 +886,7 @@ impl StillEngine {
 
     /// Returns a single message by ID (works for messages older than the default chat page window).
     pub fn message(&self, message_id: i64) -> Result<Option<ChatMessage>> {
+        let labels = self.labels.get();
         let lookup = self.store.with_conn(|conn| {
             let dao = ChatDao::new(conn);
             let Some(row) = dao.message(message_id)? else {
@@ -861,7 +899,7 @@ impl StillEngine {
                     let rec = dao.recipient(sid)?;
                     Some(
                         rec.and_then(|r| r.name.or(r.profile_name).or(r.e164))
-                            .unwrap_or_else(|| "Unknown".to_owned()),
+                            .unwrap_or_else(|| labels.unknown.clone()),
                     )
                 }
             };
@@ -872,16 +910,16 @@ impl StillEngine {
                             Some(r)
                                 if r.aci.is_some() && r.aci.as_deref() == self_aci.as_deref() =>
                             {
-                                "You".to_owned()
+                                labels.you.clone()
                             }
                             Some(r) => r
                                 .name
                                 .or(r.profile_name)
                                 .or(r.e164)
-                                .unwrap_or_else(|| "Unknown".to_owned()),
-                            None => "Unknown".to_owned(),
+                                .unwrap_or_else(|| labels.unknown.clone()),
+                            None => labels.unknown.clone(),
                         },
-                        None => "Unknown".to_owned(),
+                        None => labels.unknown.clone(),
                     };
                     Some(format!("{author}: {qt}"))
                 }
@@ -899,9 +937,9 @@ impl StillEngine {
                         AttachmentKind::File
                     };
                     let default_name = match kind {
-                        AttachmentKind::Photo => "Photo",
-                        AttachmentKind::Voice => "Voice",
-                        AttachmentKind::File => "File",
+                        AttachmentKind::Photo => &labels.photo,
+                        AttachmentKind::Voice => &labels.voice_note,
+                        AttachmentKind::File => &labels.file,
                     };
                     ChatAttachment {
                         id: f.id,
@@ -934,13 +972,49 @@ impl StillEngine {
                 quote,
                 reactions,
                 attachments,
+                poll: dao.poll(message_id)?.as_ref().map(map_poll),
                 is_event: row.kind == 1,
             }))
         })?;
         Ok(lookup)
     }
 
+    /// Who chose each option of a poll, by name and in the order they voted; empty when the
+    /// message carries no poll.
+    pub fn poll_voters(&self, message_id: i64) -> Result<Vec<Vec<String>>> {
+        let labels = self.labels.get();
+        let voters = self.store.with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            let Some(poll) = dao.poll(message_id)? else {
+                return Ok(Vec::new());
+            };
+            let mut names = std::collections::HashMap::new();
+            for vote in &poll.votes {
+                let name = if vote.voter_id == 0 {
+                    labels.you.clone()
+                } else {
+                    dao.recipient(vote.voter_id)?
+                        .and_then(|r| r.name.or(r.profile_name).or(r.e164))
+                        .unwrap_or_else(|| labels.unknown.clone())
+                };
+                names.insert(vote.voter_id, name);
+            }
+            Ok((0u32..)
+                .take(poll.options.len())
+                .map(|position| {
+                    poll.votes
+                        .iter()
+                        .filter(|v| v.positions.contains(&position))
+                        .map(|v| names[&v.voter_id].clone())
+                        .collect()
+                })
+                .collect())
+        })?;
+        Ok(voters)
+    }
+
     pub fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
+        let labels = self.labels.get();
         let trimmed = query.trim();
         if trimmed.chars().count() < 2 {
             return Ok(Vec::new());
@@ -954,11 +1028,11 @@ impl StillEngine {
             .into_iter()
             .map(|r| {
                 let title = if r.group_id.is_some() {
-                    r.title.unwrap_or_else(|| "Group".to_owned())
+                    r.title.unwrap_or_else(|| labels.unnamed_group.clone())
                 } else if r.aci.is_some() && r.aci == self_aci {
-                    "Note to Self".to_owned()
+                    labels.note_to_self.clone()
                 } else {
-                    r.name.unwrap_or_else(|| "Unknown contact".to_owned())
+                    r.name.unwrap_or_else(|| labels.unknown_contact.clone())
                 };
                 SearchHit {
                     message_id: r.message_id,
@@ -1040,7 +1114,43 @@ impl StillEngine {
 
     pub fn send_text(&self, thread_id: i64, text: &str, reply_to: Option<i64>) -> Result<()> {
         self.processor_or_adhoc()?
-            .outgoing(thread_id, Some(text), reply_to, None)?;
+            .outgoing(thread_id, Some(text), reply_to, None, None)?;
+        if let Some(sess) = self.running_session() {
+            sess.expiry_notify.notify_one();
+            sess.send_notify.notify_one();
+        }
+        self.events.on_data_changed();
+        Ok(())
+    }
+
+    /// Queues a poll. Signal drops one outside its limits, so those are checked here.
+    pub fn send_poll(
+        &self,
+        thread_id: i64,
+        question: &str,
+        options: &[String],
+        allow_multiple: bool,
+    ) -> Result<()> {
+        const MAX_CHARS: usize = 100;
+        let valid =
+            |text: &str| !text.trim().is_empty() && text.trim().encode_utf16().count() <= MAX_CHARS;
+        if !valid(question)
+            || !(2..=10).contains(&options.len())
+            || !options.iter().all(|o| valid(o))
+        {
+            return Err(SignalError::Config("poll is outside Signal's limits").into());
+        }
+        let question = question.trim();
+        let poll = PollRow {
+            message_id: 0,
+            question: question.to_owned(),
+            allow_multiple,
+            ended: false,
+            options: options.iter().map(|o| o.trim().to_owned()).collect(),
+            votes: Vec::new(),
+        };
+        self.processor_or_adhoc()?
+            .outgoing(thread_id, Some(question), None, None, Some(poll))?;
         if let Some(sess) = self.running_session() {
             sess.expiry_notify.notify_one();
             sess.send_notify.notify_one();
@@ -1093,6 +1203,7 @@ impl StillEngine {
                 voice_note,
                 local_path: Some(vault_path.to_string_lossy().into_owned()),
             }),
+            None,
         );
         if let Err(err) = commit {
             let _ = std::fs::remove_file(&vault_path);
@@ -1180,24 +1291,73 @@ impl StillEngine {
         });
     }
 
+    /// Chooses one option of a poll, or drops it if it was chosen.
+    pub fn vote(&self, message_id: i64, position: u32) {
+        let Some(sess) = self.running_session() else {
+            return;
+        };
+        let transport = Arc::clone(&self.transport);
+        let events = Arc::clone(&self.events);
+        self.runtime.spawn(async move {
+            if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
+                let _ = sess
+                    .send_queue
+                    .vote(&auth_ws, unauth.as_deref(), message_id, position, || {
+                        events.on_data_changed()
+                    })
+                    .await;
+                events.on_data_changed();
+            }
+        });
+    }
+
+    /// Ends one of our own polls for everyone.
+    pub fn end_poll(&self, message_id: i64) {
+        let Some(sess) = self.running_session() else {
+            return;
+        };
+        let Some((msg, thread)) = self.own_message(message_id) else {
+            return;
+        };
+        let transport = Arc::clone(&self.transport);
+        let events = Arc::clone(&self.events);
+        self.runtime.spawn(async move {
+            if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
+                let at = now_millis();
+                if matches!(
+                    sess.send_queue
+                        .end_poll(&auth_ws, unauth.as_deref(), &thread, msg.sent_at, at)
+                        .await,
+                    Ok(true)
+                ) {
+                    let _ = sess.processor.end_poll_locally(message_id, at);
+                    events.on_data_changed();
+                }
+            }
+        });
+    }
+
+    /// A message this account wrote, with its conversation.
+    fn own_message(&self, message_id: i64) -> Option<(MessageRow, ThreadRow)> {
+        self.store
+            .with_conn(|conn| {
+                let dao = ChatDao::new(conn);
+                let Some(msg) = dao.message(message_id)?.filter(|m| m.sender_id.is_none()) else {
+                    return Ok(None);
+                };
+                Ok(dao.thread(msg.thread_id)?.map(|thread| (msg, thread)))
+            })
+            .ok()
+            .flatten()
+    }
+
     pub fn edit_message(&self, message_id: i64, text: &str) {
         let Some(sess) = self.running_session() else {
             return;
         };
-        let lookup = self.store.with_conn(|conn| {
-            let dao = ChatDao::new(conn);
-            let Some(msg) = dao.message(message_id)? else {
-                return Ok(None);
-            };
-            if msg.sender_id.is_some() {
-                return Ok(None);
-            }
-            let Some(thread) = dao.thread(msg.thread_id)? else {
-                return Ok(None);
-            };
-            Ok(Some((msg, thread)))
-        });
-        let Ok(Some((msg, thread))) = lookup else {
+        let Some((msg, thread)) = self.own_message(message_id) else {
             return;
         };
         let text = text.to_owned();
@@ -1238,20 +1398,7 @@ impl StillEngine {
         let Some(sess) = self.running_session() else {
             return;
         };
-        let lookup = self.store.with_conn(|conn| {
-            let dao = ChatDao::new(conn);
-            let Some(msg) = dao.message(message_id)? else {
-                return Ok(None);
-            };
-            if msg.sender_id.is_some() {
-                return Ok(None);
-            }
-            let Some(thread) = dao.thread(msg.thread_id)? else {
-                return Ok(None);
-            };
-            Ok(Some((msg, thread)))
-        });
-        let Ok(Some((msg, thread))) = lookup else {
+        let Some((msg, thread)) = self.own_message(message_id) else {
             return;
         };
         let transport = Arc::clone(&self.transport);
@@ -1484,6 +1631,7 @@ impl StillEngine {
         };
         let transport = Arc::clone(&self.transport);
         let events = Arc::clone(&self.events);
+        let labels = Arc::clone(&self.labels);
         self.runtime.spawn(async move {
             if let Some(auth_ws) = sess.receive_loop.active_connection().await
                 && let Ok((signed, former)) = sess.directory.leave_group(&auth_ws, thread_id).await
@@ -1498,7 +1646,7 @@ impl StillEngine {
                         &former,
                     )
                     .await;
-                let _ = sess.processor.note(thread_id, "You left the group");
+                let _ = sess.processor.note(thread_id, &labels.get().left_group);
                 events.on_data_changed();
             }
         });
@@ -1627,6 +1775,7 @@ impl StillEngine {
     // --- RingRTC Calling Bridge ---
 
     pub fn call_peer_for_thread(&self, thread_id: i64) -> Result<Option<CallPeerInfo>> {
+        let labels = self.labels.get();
         self.store
             .with_conn(|conn| {
                 let dao = ChatDao::new(conn);
@@ -1646,7 +1795,7 @@ impl StillEngine {
                     .name
                     .or(rec.profile_name)
                     .or(rec.e164)
-                    .unwrap_or_else(|| "Unknown".to_owned());
+                    .unwrap_or_else(|| labels.unknown.clone());
                 Ok(Some(CallPeerInfo {
                     aci,
                     thread_id,
@@ -1658,6 +1807,7 @@ impl StillEngine {
     }
 
     pub fn call_peer_for_aci(&self, aci: &str) -> Result<Option<CallPeerInfo>> {
+        let labels = self.labels.get();
         self.store
             .with_conn(|conn| {
                 let dao = ChatDao::new(conn);
@@ -1671,7 +1821,7 @@ impl StillEngine {
                     .name
                     .or(rec.profile_name)
                     .or(rec.e164)
-                    .unwrap_or_else(|| "Unknown".to_owned());
+                    .unwrap_or_else(|| labels.unknown.clone());
                 Ok(Some(CallPeerInfo {
                     aci: aci.to_owned(),
                     thread_id: thread.id,
@@ -1749,6 +1899,7 @@ struct EngineBridgeSink {
     transport: Arc<SignalTransport>,
     attachments_dir: PathBuf,
     events: Arc<dyn EngineEventSink>,
+    labels: Arc<SharedLabels>,
     runtime_handle: tokio::runtime::Handle,
     session_slot: Arc<StdMutex<Option<Weak<RunningSession>>>>,
     legacy_db_pending_purge: Arc<StdMutex<Option<PathBuf>>>,
@@ -1862,6 +2013,7 @@ impl EventSink for EngineBridgeSink {
     }
 
     fn on_new_message(&self, msg: NewMessage) {
+        let labels = self.labels.get();
         self.events.on_data_changed();
         if let Ok(settings) = read_settings(&self.store)
             && settings.notifications
@@ -1875,13 +2027,13 @@ impl EventSink for EngineBridgeSink {
                 }
                 let sender = dao
                     .last_sender_name(msg.thread_id)?
-                    .unwrap_or_else(|| "Unknown contact".to_owned());
+                    .unwrap_or_else(|| labels.unknown_contact.clone());
                 Ok(Some((t, sender)))
             })
         {
             let is_group = thread.group_id.is_some();
             let title = if is_group {
-                thread.title.unwrap_or_else(|| "Group".to_owned())
+                thread.title.unwrap_or_else(|| labels.unnamed_group.clone())
             } else {
                 sender.clone()
             };
@@ -2149,17 +2301,43 @@ fn read_settings(store: &StillStore) -> Result<AppSettings> {
         .map_err(Into::into)
 }
 
-fn map_thread_summary(row: ThreadListRow, self_aci: Option<&str>) -> ThreadSummary {
+fn map_poll(poll: &PollRow) -> ChatPoll {
+    let own = poll.own_vote();
+    ChatPoll {
+        allow_multiple: poll.allow_multiple,
+        ended: poll.ended,
+        options: poll
+            .options
+            .iter()
+            .zip(0u32..)
+            .map(|(text, position)| ChatPollOption {
+                text: text.clone(),
+                votes: poll
+                    .votes
+                    .iter()
+                    .filter(|v| v.positions.contains(&position))
+                    .count() as i32,
+                chosen: own.is_some_and(|v| v.positions.contains(&position)),
+            })
+            .collect(),
+    }
+}
+
+fn map_thread_summary(
+    row: ThreadListRow,
+    self_aci: Option<&str>,
+    labels: &Labels,
+) -> ThreadSummary {
     let is_self = row.aci.is_some() && row.aci.as_deref() == self_aci;
     let is_group = row.group_id.is_some();
     let title = if is_group {
-        row.title.unwrap_or_else(|| "Group".to_owned())
+        row.title.unwrap_or_else(|| labels.unnamed_group.clone())
     } else if is_self {
-        "Note to Self".to_owned()
+        labels.note_to_self.clone()
     } else {
         row.name
             .or(row.e164)
-            .unwrap_or_else(|| "Unknown contact".to_owned())
+            .unwrap_or_else(|| labels.unknown_contact.clone())
     };
     ThreadSummary {
         id: row.id,
@@ -2236,6 +2414,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD as BASE64;
     use libsignal_core::Aci;
     use libsignal_protocol::IdentityKeyPair;
+    use still_store::chats::PollVoteRow;
     use still_store::schema::ensure_schema;
 
     use crate::platform::DesktopPower;
@@ -2433,6 +2612,48 @@ mod tests {
         engine.set_archived(tid, true).unwrap();
         assert_eq!(engine.archived_count().unwrap(), 1);
         assert!(sink.data_changes.load(Ordering::Relaxed) >= 3);
+
+        // A poll lists who chose each option, this account as "You".
+        let poll_msg = msgs[0].id;
+        engine
+            .store
+            .with_conn(|c| {
+                let ada: i64 = c.query_row(
+                    "SELECT id FROM recipient WHERE name = 'Ada Lovelace'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let dao = ChatDao::new(c);
+                dao.insert_poll(&PollRow {
+                    message_id: poll_msg,
+                    question: "Tea?".into(),
+                    allow_multiple: true,
+                    ended: false,
+                    options: vec!["Yes".into(), "No".into(), "Later".into()],
+                    votes: vec![
+                        PollVoteRow {
+                            voter_id: ada,
+                            vote_count: 1,
+                            positions: vec![0, 2],
+                        },
+                        PollVoteRow {
+                            voter_id: 0,
+                            vote_count: 1,
+                            positions: vec![0],
+                        },
+                    ],
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            engine.poll_voters(poll_msg).unwrap(),
+            vec![
+                vec!["Ada Lovelace".to_owned(), "You".to_owned()],
+                vec![],
+                vec!["Ada Lovelace".to_owned()],
+            ]
+        );
+        assert!(engine.poll_voters(msgs_after[2].id).unwrap().is_empty());
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

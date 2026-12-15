@@ -88,10 +88,17 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import com.kongeskog.still.bridge.AttachmentKind
+import com.kongeskog.still.ui.AttachScreen
 import com.kongeskog.still.ui.AttachmentItem
 import com.kongeskog.still.ui.AttachmentMedia
 import com.kongeskog.still.ui.AttachmentType
+import com.kongeskog.still.ui.NewPollScreen
 import com.kongeskog.still.ui.PhotoScreen
+import com.kongeskog.still.ui.PollOptionUi
+import com.kongeskog.still.ui.PollUi
+import com.kongeskog.still.ui.PollVotesOption
+import com.kongeskog.still.ui.PollVotesScreen
+import com.kongeskog.still.ui.PollVotesUi
 import com.kongeskog.still.ui.RecordingUi
 import java.io.File
 import java.text.SimpleDateFormat
@@ -111,6 +118,9 @@ private sealed interface Nav {
     data object Threads : Nav
     data class Chat(val thread: Long) : Nav
     data class Message(val thread: Long, val message: Long) : Nav
+    data class PollVotes(val thread: Long, val message: Long) : Nav
+    data class Attach(val thread: Long) : Nav
+    data class NewPoll(val thread: Long) : Nav
     data class Details(val thread: Long) : Nav
     data class Timer(val thread: Long) : Nav
     data class Rename(val thread: Long) : Nav
@@ -175,7 +185,7 @@ class MainActivity : ComponentActivity() {
     private val player = VoicePlayer()
     /** The conversation a picked photo or file is for; set just before the picker opens. */
     private var attachTo: Long? = null
-    /** Optional navigation action (e.g. popping Details) run once a file is picked. */
+    /** Navigation (such as leaving the attach menu) run once a file is picked. */
     private var afterAttach: (() -> Unit)? = null
 
     private fun finishAttach(uri: Uri?) {
@@ -225,9 +235,9 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) Manifest.permission.READ_MEDIA_IMAGES
         else Manifest.permission.READ_EXTERNAL_STORAGE
 
-    private fun pickPhoto(threadId: Long) {
+    private fun pickPhoto(threadId: Long, onPicked: () -> Unit) {
         attachTo = threadId
-        afterAttach = null
+        afterAttach = onPicked
         val intent = muditaPhotoPickerIntent()
         if (intent.resolveActivity(packageManager) != null) {
             val permission = photoReadPermission()
@@ -246,7 +256,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun pickFile(threadId: Long, onPicked: (() -> Unit)? = null) {
+    private fun pickFile(threadId: Long, onPicked: () -> Unit) {
         attachTo = threadId
         afterAttach = onPicked
         runCatching { filePicker.launch("*/*") }
@@ -514,7 +524,7 @@ class MainActivity : ComponentActivity() {
                     archived = archived, onArchived = { push(Nav.Archived) },
                     threads = threadItems,
                     // A connection problem matters most, then a running import, then a build that is getting old.
-                    status = shownConnection?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
+                    status = shownConnection?.let(client::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
                     onOpen = { push(Nav.Chat(it)) },
                     onNew = { push(Nav.Contacts) },
                     onSettings = { push(Nav.Settings(SettingsPage.Main)) },
@@ -534,7 +544,24 @@ class MainActivity : ComponentActivity() {
                 onDetails = { push(Nav.Details(top.thread)) },
                 onMessage = { push(Nav.Message(top.thread, it)) },
                 onPhoto = { push(Nav.Photo(it)) },
+                onAttach = { push(Nav.Attach(top.thread)) },
+                onPollVotes = { push(Nav.PollVotes(top.thread, it)) },
             )
+            is Nav.PollVotes -> PollVotesPage(client, top.message, onBack = pop)
+            is Nav.Attach -> {
+                val thread by remember(top.thread) { client.thread(top.thread) }.collectAsState(lastThread[top.thread])
+                AttachScreen(
+                    onBack = pop,
+                    onPhoto = { pickPhoto(top.thread, onPicked = pop) },
+                    onFile = { pickFile(top.thread, onPicked = pop) },
+                    onPoll = if (thread?.isGroup == true) { { push(Nav.NewPoll(top.thread)) } } else null,
+                )
+            }
+            is Nav.NewPoll -> NewPollScreen(onBack = pop) { question, options, allowMultiple ->
+                client.enqueuePoll(top.thread, question, options, allowMultiple)
+                pop() // to the attach menu
+                pop() // to the conversation
+            }
             is Nav.Photo -> PhotoScreen(top.path, onBack = pop)
             is Nav.Message -> MessagePage(
                 client, top, settings, onBack = pop,
@@ -656,6 +683,7 @@ class MainActivity : ComponentActivity() {
                 onLinked = {
                     lastThread.clear()
                     lastMessages.clear()
+                    drafts.clear()
                     lastContacts = null
                     lastArchived = null
                     reply = null
@@ -752,6 +780,8 @@ class MainActivity : ComponentActivity() {
 
     private val lastThread = HashMap<Long, com.kongeskog.still.bridge.ThreadSummary>()
     private val lastMessages = HashMap<Long, List<com.kongeskog.still.bridge.ChatMessage>>()
+    /** Text written but not sent, so that a visit to another screen does not lose it. */
+    private val drafts = HashMap<Long, String>()
     private var lastContacts: List<com.kongeskog.still.bridge.Contact>? = null
     private var lastArchived: List<com.kongeskog.still.bridge.ThreadSummary>? = null
 
@@ -762,6 +792,8 @@ class MainActivity : ComponentActivity() {
         inCall: Boolean = false,
         replyTo: Long?, onReplyDone: () -> Unit, editing: Long?, onEditDone: () -> Unit,
         onBack: () -> Unit, onDetails: () -> Unit, onMessage: (Long) -> Unit, onPhoto: (String) -> Unit,
+        onAttach: () -> Unit,
+        onPollVotes: (Long) -> Unit,
     ) {
         // Start from what was last shown for this conversation: single e-ink frame on the way in,
         // on the way back from another screen, or when loading earlier messages.
@@ -811,7 +843,7 @@ class MainActivity : ComponentActivity() {
                         items += BubbleItem(-m.id, false, null, date, "", system = true)
                     }
                     if (m.isEvent) {
-                        items += BubbleItem(m.id, false, null, listOfNotNull(m.sender, m.body).joinToString(": ").takeIf { m.body.startsWith("Group") } ?: m.body, "", system = true)
+                        items += BubbleItem(m.id, false, null, if (current.isGroup) listOfNotNull(m.sender, m.body).joinToString(": ") else m.body, "", system = true)
                         continue
                     }
                     val groupedWithPrev = i > 0 && sameBurst(messages[i - 1], m)
@@ -833,6 +865,12 @@ class MainActivity : ComponentActivity() {
                                 AttachmentKind.Voice -> AttachmentItem(it.id, AttachmentType.Voice, it.path, getString(com.kongeskog.still.ui.R.string.voice_note) + waiting)
                                 AttachmentKind.File -> AttachmentItem(it.id, AttachmentType.File, it.path, it.name)
                             }
+                        },
+                        poll = m.poll?.let { p ->
+                            PollUi(
+                                p.options.map { PollOptionUi(it.text, it.votes, it.chosen) }, p.allowMultiple, p.ended,
+                                canVote = !p.ended && m.status != MessageStatus.Sending && m.status != MessageStatus.Failed,
+                            )
                         },
                         groupedWithPrev = groupedWithPrev,
                         groupedWithNext = groupedWithNext,
@@ -863,7 +901,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             },
-            onAttach = { pickPhoto(id) },
+            onAttach = onAttach,
+            onVote = client::vote,
+            onPollVotes = onPollVotes,
+            draft = drafts[id].orEmpty(),
+            onDraft = { drafts[id] = it },
             recording = recorder.since.value?.let { RecordingUi(elapsed(it)) },
             onRecord = {
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) recorder.start()
@@ -878,7 +920,7 @@ class MainActivity : ComponentActivity() {
             showSenders = current.isGroup,
             largeText = settings.largeText,
             enterSends = settings.enterSends,
-            replyingTo = replyTo?.let { target -> messages.firstOrNull { it.id == target } }?.let { "${it.sender ?: "You"}: ${messagePreview(it)}" },
+            replyingTo = replyTo?.let { target -> messages.firstOrNull { it.id == target } }?.let { "${it.sender ?: getString(com.kongeskog.still.bridge.R.string.label_you)}: ${messagePreview(it)}" },
             onCancelReply = onReplyDone,
             onBack = onBack,
             onDetails = onDetails,
@@ -950,9 +992,10 @@ class MainActivity : ComponentActivity() {
                 body = messagePreview(current), sent = fullTime(current.sentAt), status = status.takeIf { current.outgoing },
                 own = current.outgoing && current.status != MessageStatus.Failed,
                 // Signal accepts edits for a day after sending.
-                canEdit = current.outgoing && current.body.isNotEmpty() && current.attachments.isEmpty() && current.status != MessageStatus.Failed &&
+                canEdit = current.outgoing && current.body.isNotEmpty() && current.attachments.isEmpty() && current.poll == null && current.status != MessageStatus.Failed &&
                     System.currentTimeMillis() - current.sentAt < DateUtils.DAY_IN_MILLIS,
                 canCopy = current.body.isNotEmpty(),
+                canEndPoll = current.outgoing && current.poll?.ended == false && current.status != MessageStatus.Sending && current.status != MessageStatus.Failed,
             ),
             onBack = onBack,
             onReact = { emoji -> client.react(current.id, emoji); onBack() },
@@ -964,6 +1007,37 @@ class MainActivity : ComponentActivity() {
             },
             onDeleteForMe = { client.deleteForMe(current.id); onBack() },
             onDeleteForEveryone = { client.deleteForEveryone(current.id); onBack() },
+            onEndPoll = { client.endPoll(current.id); onBack() },
+        )
+    }
+
+    /** Who voted for what in one poll; follows new votes while open. */
+    @Composable
+    private fun PollVotesPage(client: SignalClient, messageId: Long, onBack: () -> Unit) {
+        var loaded by remember(messageId) { mutableStateOf(false) }
+        val message by produceState<com.kongeskog.still.bridge.ChatMessage?>(null, messageId) {
+            client.message(messageId).collect { value = it; loaded = true }
+        }
+        val voters by remember(messageId) { client.pollVoters(messageId) }.collectAsState(emptyList())
+        val current = message
+        val poll = current?.poll
+        // Deleted while open: nothing left to show.
+        if (current == null || poll == null) {
+            if (loaded) LaunchedEffect(Unit) { onBack() }
+            return
+        }
+        val most = poll.options.maxOfOrNull { it.votes } ?: 0
+        PollVotesScreen(
+            PollVotesUi(
+                question = current.body,
+                ended = poll.ended,
+                options = poll.options.mapIndexed { i, option ->
+                    PollVotesOption(option.text, voters.getOrNull(i).orEmpty(), leading = most > 0 && option.votes == most)
+                },
+                canEnd = current.outgoing && !poll.ended && current.status != MessageStatus.Sending && current.status != MessageStatus.Failed,
+            ),
+            onBack = onBack,
+            onEnd = { client.endPoll(current.id) },
         )
     }
 
@@ -1115,7 +1189,7 @@ class MainActivity : ComponentActivity() {
             SettingsUi(
                 number = account?.number ?: getString(R.string.app_unknown),
                 device = if (account?.deviceId == 1) getString(R.string.app_main_device) else getString(R.string.linked_device_n, account?.deviceId ?: 0),
-                connection = connectionText(connection),
+                connection = client.connectionText(connection),
                 isMain = account?.deviceId == 1,
                 signedOut = connection == "Signed out by Signal. Link again.",
                 updateDue = client.updateDue, librariesUpdated = client.librariesUpdated,
@@ -1138,17 +1212,6 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    /** The client reports connection states in English; only the screen is translated. */
-    private fun connectionText(state: String): String = when (state) {
-        "Connected" -> getString(R.string.app_connected)
-        "Connecting…" -> getString(R.string.app_connecting)
-        "Not connected" -> getString(R.string.app_not_connected)
-        "Signed out by Signal. Link again." -> getString(R.string.app_signed_out)
-        "Signal no longer accepts this version. Still needs updating." ->
-            getString(R.string.app_signal_version_unsupported)
-        else -> state
-    }
-
     private fun messagePreview(m: com.kongeskog.still.bridge.ChatMessage): String =
         m.body.ifEmpty {
             val att = m.attachments.firstOrNull()
@@ -1162,11 +1225,11 @@ class MainActivity : ComponentActivity() {
 
     private fun duration(seconds: Int): String = when {
         seconds == 0 -> getString(R.string.app_off)
-        seconds % 604800 == 0 -> "${seconds / 604800} wk"
-        seconds % 86400 == 0 -> "${seconds / 86400} d"
-        seconds % 3600 == 0 -> "${seconds / 3600} h"
-        seconds % 60 == 0 -> "${seconds / 60} min"
-        else -> "$seconds s"
+        seconds % 604800 == 0 -> getString(com.kongeskog.still.bridge.R.string.label_weeks, "${seconds / 604800}")
+        seconds % 86400 == 0 -> getString(com.kongeskog.still.bridge.R.string.label_days, "${seconds / 86400}")
+        seconds % 3600 == 0 -> getString(com.kongeskog.still.bridge.R.string.label_hours, "${seconds / 3600}")
+        seconds % 60 == 0 -> getString(com.kongeskog.still.bridge.R.string.label_minutes, "${seconds / 60}")
+        else -> getString(com.kongeskog.still.bridge.R.string.label_seconds, "$seconds")
     }
 
     private fun fullTime(time: Long): String =
