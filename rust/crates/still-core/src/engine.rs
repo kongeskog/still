@@ -14,12 +14,14 @@ use libsignal_net::chat::server_requests::ServerEvent;
 use libsignal_protocol::Fingerprint;
 use prost::Message as _;
 use still_signal::SignalError;
-use still_signal::calling::TurnServerInfo;
+use still_signal::calling::{CallingHttpReply, TurnServerInfo, send_sfu_http_request};
 use still_signal::cipher::{UndecryptableEnvelope, parse_aci};
-use still_signal::env::LIBRARIES_UPDATED;
+use still_signal::env::{LIBRARIES_UPDATED, SFU_URL, endorsement_public_key_bytes};
 use still_signal::proto::signalservice::{CallMessage, call_message};
 use still_signal::transport::SignalTransport;
 use still_store::account::{AccountDao, keys};
+use still_store::call_links::CallLinkDao;
+pub use still_store::call_links::CallLinkRow;
 use still_store::chats::{AttachmentRow, ChatDao, ThreadListRow};
 use still_store::{
     AccountKind, DB_KEY_LEN, StillStore, is_plaintext_sqlite, migrate_plaintext_to_encrypted,
@@ -31,8 +33,10 @@ use zeroize::Zeroizing;
 
 use crate::attachments::AttachmentManager;
 use crate::calls::{
-    CallHangupKind, CallIdentityKeys, OutgoingCallMessage, fetch_turn_servers, peer_call_keys,
-    send_call_signaling,
+    CallHangupKind, CallIdentityKeys, GroupCallMemberCipher, GroupCallPeerInfo,
+    OutgoingCallMessage, fetch_turn_servers, group_call_member_ciphers,
+    group_call_peer_for_group_id, group_call_peer_for_thread, peer_call_keys,
+    resolve_display_names, send_call_signaling,
 };
 use crate::directory::Directory;
 use crate::history;
@@ -219,6 +223,7 @@ pub struct DecodedCallSignaling {
     pub ice_updates: Vec<DecodedCallIceUpdate>,
     pub hangup: Option<DecodedCallHangup>,
     pub busy_call_id: Option<i64>,
+    pub opaque: Option<Vec<u8>>,
 }
 
 /// High-level events pushed from [`StillEngine`] up to Android (`SignalClient` / `Notifier` / `Calls`)
@@ -233,6 +238,7 @@ pub trait EngineEventSink: Send + Sync {
     fn on_link_transfer_status(&self, _status: Option<String>) {}
     fn on_link_state(&self, _state: LinkState) {}
     fn on_incoming_call(&self, _call: DecodedCallSignaling) {}
+    fn on_group_call_update(&self, _thread_id: i64, _era_id: Option<String>) {}
 }
 
 #[derive(Debug, Default)]
@@ -1721,6 +1727,276 @@ impl StillEngine {
             .await
         })
     }
+
+    // --- Group Voice Calls & Signal Call Links ---
+
+    pub fn sfu_url() -> &'static str {
+        SFU_URL
+    }
+
+    pub fn endorsement_public_key(&self) -> Result<Vec<u8>> {
+        Ok(endorsement_public_key_bytes()?)
+    }
+
+    pub fn send_sfu_http_request(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<CallingHttpReply> {
+        let http_method: http::Method = method
+            .parse()
+            .map_err(|_| SignalError::Config("invalid SFU HTTP method"))?;
+        let transport = Arc::clone(&self.transport);
+        let url = url.to_owned();
+        let headers = headers.to_vec();
+        let body = body.map(|b| b.to_vec());
+        self.runtime.block_on(async move {
+            Ok(
+                send_sfu_http_request(&transport, &url, http_method, &headers, body.as_deref())
+                    .await?,
+            )
+        })
+    }
+
+    pub fn group_call_peer_for_thread(&self, thread_id: i64) -> Result<Option<GroupCallPeerInfo>> {
+        group_call_peer_for_thread(&self.store, thread_id)
+    }
+
+    pub fn group_call_peer_for_group_id(
+        &self,
+        group_id: &[u8],
+    ) -> Result<Option<GroupCallPeerInfo>> {
+        group_call_peer_for_group_id(&self.store, group_id)
+    }
+
+    pub fn group_call_member_ciphers(&self, thread_id: i64) -> Result<Vec<GroupCallMemberCipher>> {
+        group_call_member_ciphers(&self.store, thread_id)
+    }
+
+    pub fn group_call_membership_proof(&self, thread_id: i64) -> Result<Vec<u8>> {
+        let Some(sess) = self.running_session() else {
+            return Err(CoreError::Signal(SignalError::Config("not connected")));
+        };
+        self.runtime.block_on(async move {
+            let auth_ws = sess
+                .receive_loop
+                .active_connection()
+                .await
+                .ok_or(SignalError::Config("no active connection"))?;
+            sess.directory
+                .group_membership_proof(&auth_ws, thread_id)
+                .await
+        })
+    }
+
+    pub fn send_call_opaque_to_group(
+        &self,
+        group_id: &[u8],
+        opaque: Vec<u8>,
+        urgent: bool,
+        override_acis: &[String],
+    ) -> bool {
+        let Some(sess) = self.running_session() else {
+            return false;
+        };
+        let group_id = group_id.to_vec();
+        let override_acis = override_acis.to_vec();
+        let transport = Arc::clone(&self.transport);
+        self.runtime.block_on(async move {
+            let Some(auth_ws) = sess.receive_loop.active_connection().await else {
+                return false;
+            };
+            let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
+            sess.send_queue
+                .send_call_message_to_group(
+                    &auth_ws,
+                    unauth.as_deref(),
+                    &group_id,
+                    opaque,
+                    urgent,
+                    &override_acis,
+                )
+                .await
+        })
+    }
+
+    pub fn send_group_call_update(&self, thread_id: i64, era_id: Option<String>) {
+        let Some(sess) = self.running_session() else {
+            return;
+        };
+        let transport = Arc::clone(&self.transport);
+        self.runtime.spawn(async move {
+            if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                let unauth = get_or_connect_unauth(&transport, &sess.unauth_ws).await;
+                sess.send_queue
+                    .send_group_call_update(&auth_ws, unauth.as_deref(), thread_id, era_id)
+                    .await;
+            }
+        });
+    }
+
+    pub fn resolve_display_names(&self, acis: &[String]) -> Result<Vec<(String, String)>> {
+        resolve_display_names(&self.store, acis)
+    }
+
+    pub fn call_link_auth_presentation(&self, root_key: &[u8]) -> Result<Vec<u8>> {
+        let Some(sess) = self.running_session() else {
+            return Err(CoreError::Signal(SignalError::Config("not connected")));
+        };
+        let root_key = root_key.to_vec();
+        self.runtime.block_on(async move {
+            let auth_ws = sess
+                .receive_loop
+                .active_connection()
+                .await
+                .ok_or(SignalError::Config("no active connection"))?;
+            sess.directory
+                .call_link_auth_presentation(&auth_ws, &root_key)
+                .await
+        })
+    }
+
+    pub fn create_call_link_auth(
+        &self,
+        room_id: &[u8],
+        root_key: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        let Some(sess) = self.running_session() else {
+            return Err(CoreError::Signal(SignalError::Config("not connected")));
+        };
+        let room_id = room_id.to_vec();
+        let root_key = root_key.to_vec();
+        self.runtime.block_on(async move {
+            let auth_ws = sess
+                .receive_loop
+                .active_connection()
+                .await
+                .ok_or(SignalError::Config("no active connection"))?;
+            sess.directory
+                .create_call_link_auth(&auth_ws, &room_id, &root_key)
+                .await
+        })
+    }
+
+    pub fn list_call_links(&self) -> Result<Vec<CallLinkRow>> {
+        Ok(self
+            .store
+            .with_conn(|conn| CallLinkDao::new(conn).list_active())?)
+    }
+
+    pub fn get_call_link(&self, room_id: &str) -> Result<Option<CallLinkRow>> {
+        Ok(self
+            .store
+            .with_conn(|conn| CallLinkDao::new(conn).get_by_room_id(room_id))?)
+    }
+
+    /// Saves or updates a call link locally. When `sync_to_storage` is true, pushes a delta
+    /// `CallLinkRecord` write to Signal's Storage Service and notifies linked devices.
+    pub fn save_call_link(&self, row: CallLinkRow, sync_to_storage: bool) -> Result<()> {
+        self.store
+            .with_conn(|conn| CallLinkDao::new(conn).upsert(&row))?;
+        self.events.on_data_changed();
+
+        if sync_to_storage && let Some(sess) = self.running_session() {
+            let root_key = row.root_key.clone();
+            let admin_passkey = row.admin_passkey.clone();
+            let deleted_at_ms = if row.revoked {
+                now_millis().max(1) as u64
+            } else {
+                0
+            };
+            self.runtime.spawn(async move {
+                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                    match sess
+                        .directory
+                        .push_call_link_to_storage(
+                            &auth_ws,
+                            root_key.clone(),
+                            admin_passkey.clone(),
+                            deleted_at_ms,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = sess.send_queue.send_storage_manifest_sync(&auth_ws).await;
+                        }
+                        Err(e) => log::warn!("CallLink storage service sync failed: {e}"),
+                    }
+                    if deleted_at_ms == 0 {
+                        let _ = sess
+                            .send_queue
+                            .send_call_link_update_sync(&auth_ws, root_key, admin_passkey)
+                            .await;
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Updates locally cached SFU metadata (`name`, `require_approval`, `revoked`) for a call link.
+    pub fn update_call_link_state(
+        &self,
+        room_id: &str,
+        name: &str,
+        require_approval: bool,
+        revoked: bool,
+    ) -> Result<()> {
+        self.store.with_conn(|conn| {
+            CallLinkDao::new(conn).update_state(room_id, name, require_approval, revoked)
+        })?;
+        self.events.on_data_changed();
+        Ok(())
+    }
+
+    /// Marks a call link revoked locally, clears its admin passkey, writes the deletion tombstone
+    /// (`deletedAtTimestampMs > 0`, empty `adminPasskey`) to Signal's Storage Service, and notifies
+    /// linked devices.
+    pub fn revoke_call_link(&self, room_id: &str) -> Result<()> {
+        let root_key = self.store.transaction(|conn| {
+            let dao = CallLinkDao::new(conn);
+            let existing = dao.get_by_room_id(room_id)?;
+            dao.mark_revoked(room_id)?;
+            Ok(existing.map(|r| r.root_key))
+        })?;
+        self.events.on_data_changed();
+
+        if let (Some(root_key), Some(sess)) = (root_key, self.running_session()) {
+            let deleted_at_ms = now_millis().max(1) as u64;
+            self.runtime.spawn(async move {
+                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                    match sess
+                        .directory
+                        .push_call_link_to_storage(&auth_ws, root_key, None, deleted_at_ms)
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = sess.send_queue.send_storage_manifest_sync(&auth_ws).await;
+                        }
+                        Err(e) => log::warn!("CallLink revoke storage service sync failed: {e}"),
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Triggers an immediate Storage Service pull (used when opening Call Links or on sync prompt).
+    pub fn refresh_storage_now(&self) {
+        let Some(sess) = self.running_session() else {
+            return;
+        };
+        let events = Arc::clone(&self.events);
+        self.runtime.spawn(async move {
+            if let Some(auth_ws) = sess.receive_loop.active_connection().await
+                && sess.directory.refresh_storage_force(&auth_ws).await.is_ok()
+            {
+                events.on_data_changed();
+            }
+        });
+    }
 }
 
 /// Connects an unauthenticated Signal WebSocket via `libsignal-net` (BoringSSL hybrid PQ TLS 1.3),
@@ -2024,6 +2300,24 @@ impl EventSink for EngineBridgeSink {
             }
         });
     }
+
+    fn on_group_call_update(&self, thread_id: i64, era_id: Option<String>) {
+        self.events.on_group_call_update(thread_id, era_id);
+    }
+
+    fn on_storage_manifest_changed(&self) {
+        let Some(sess) = self.session() else {
+            return;
+        };
+        let events = Arc::clone(&self.events);
+        self.runtime_handle.spawn(async move {
+            if let Some(auth_ws) = sess.receive_loop.active_connection().await
+                && sess.directory.refresh_storage_force(&auth_ws).await.is_ok()
+            {
+                events.on_data_changed();
+            }
+        });
+    }
 }
 
 async fn evict_unauth_ws(slot: &Arc<AsyncMutex<Option<Arc<ChatConnection>>>>) {
@@ -2110,6 +2404,7 @@ fn decode_call_signaling(call: &IncomingCallSignaling) -> Result<DecodedCallSign
         })
     });
     let busy_call_id = msg.busy.and_then(|b| b.id).map(|id| id as i64);
+    let opaque = msg.opaque.and_then(|o| o.data);
 
     Ok(DecodedCallSignaling {
         sender_aci: call.sender_aci.clone(),
@@ -2120,6 +2415,7 @@ fn decode_call_signaling(call: &IncomingCallSignaling) -> Result<DecodedCallSign
         ice_updates,
         hangup,
         busy_call_id,
+        opaque,
     })
 }
 
@@ -2433,6 +2729,153 @@ mod tests {
         engine.set_archived(tid, true).unwrap();
         assert_eq!(engine.archived_count().unwrap(), 1);
         assert!(sink.data_changes.load(Ordering::Relaxed) >= 3);
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_call_signaling_ciphers_and_call_link_storage_sync_work_end_to_end() {
+        let mut rng = rand::rng();
+        let suffix: u64 = rand::Rng::random(&mut rng);
+        let dir = std::env::temp_dir().join(format!("still-group-call-test-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("still-pq.db");
+        let att_dir = dir.join("attachments");
+        let key = [0x55u8; 32];
+
+        let sink = Arc::new(CountingSink {
+            data_changes: AtomicUsize::new(0),
+        });
+        let engine = StillEngine::open_or_migrate(
+            &db_path,
+            None,
+            &att_dir,
+            &key,
+            Arc::new(DesktopPower),
+            sink,
+        )
+        .unwrap();
+
+        let self_aci = Aci::from_uuid_bytes([0x11; 16]);
+        let alice_aci = Aci::from_uuid_bytes([0x22; 16]);
+        let group_mk = [0x77u8; 32];
+        let gid_b64 = still_signal::directory::group_id_b64_from_master_key(group_mk);
+        let gid_bytes = BASE64.decode(&gid_b64).unwrap();
+
+        let tid = engine
+            .store
+            .transaction(|conn| {
+                AccountDao::new(conn).put_str(keys::ACI, &self_aci.service_id_string())?;
+                let dao = ChatDao::new(conn);
+                let rid = dao.insert_recipient(&still_store::chats::RecipientRow {
+                    id: 0,
+                    aci: Some(alice_aci.service_id_string()),
+                    pni: None,
+                    e164: None,
+                    name: Some("Alice".into()),
+                    profile_key: None,
+                    profile_name: None,
+                    profile_fetched_at: 0,
+                    expire_timer_version: 0,
+                })?;
+                let tid = dao.insert_thread(&still_store::chats::ThreadRow {
+                    id: 0,
+                    recipient_id: None,
+                    group_id: Some(gid_b64.clone()),
+                    group_master_key: Some(group_mk.to_vec()),
+                    title: Some("Hikers".into()),
+                    last_message_at: 0,
+                    snippet: None,
+                    unread: 0,
+                    expire_timer: 0,
+                    group_revision: 1,
+                    can_edit: true,
+                    muted: false,
+                    pinned: false,
+                    blocked: false,
+                    archived: false,
+                })?;
+                dao.set_group_members(tid, &[rid])?;
+                Ok(tid)
+            })
+            .unwrap();
+
+        // Group call peer lookup by thread_id and raw group_id bytes.
+        let peer_by_tid = engine.group_call_peer_for_thread(tid).unwrap().unwrap();
+        assert_eq!(peer_by_tid.name, "Hikers");
+        assert_eq!(peer_by_tid.group_id, gid_bytes);
+        let peer_by_gid = engine
+            .group_call_peer_for_group_id(&gid_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer_by_gid.thread_id, tid);
+
+        // Member ciphers include both Alice and Self.
+        let ciphers = engine.group_call_member_ciphers(tid).unwrap();
+        assert_eq!(ciphers.len(), 2);
+
+        // Display name resolution maps Alice -> "Alice" and self -> "You".
+        let names = engine
+            .resolve_display_names(&[alice_aci.service_id_string(), self_aci.service_id_string()])
+            .unwrap();
+        assert_eq!(names[0].1, "Alice");
+        assert_eq!(names[1].1, "You");
+
+        // Opaque CallMessage round-trip through decode_call_signaling.
+        let opaque_proto = OutgoingCallMessage::Opaque {
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            urgent: true,
+        }
+        .into_proto();
+        let decoded = decode_call_signaling(&IncomingCallSignaling {
+            sender_aci: alice_aci.service_id_string(),
+            sender_device_id: 2,
+            call_message_proto: opaque_proto.encode_to_vec(),
+            age_seconds: 3,
+        })
+        .unwrap();
+        assert_eq!(
+            decoded.opaque.as_deref(),
+            Some(&[0xDE, 0xAD, 0xBE, 0xEF][..])
+        );
+
+        // Storage Service CallLinkRecord import + invalid record rejection.
+        let valid_rk = vec![0x12u8; 16];
+        let invalid_rk = vec![0x34u8; 16];
+        let records = vec![
+            still_signal::proto::signalservice::StorageRecord {
+                record: Some(
+                    still_signal::proto::signalservice::storage_record::Record::CallLink(
+                        still_signal::proto::signalservice::CallLinkRecord {
+                            root_key: valid_rk.clone(),
+                            admin_passkey: vec![0xAA; 16],
+                            deleted_at_timestamp_ms: 0,
+                        },
+                    ),
+                ),
+            },
+            still_signal::proto::signalservice::StorageRecord {
+                record: Some(
+                    still_signal::proto::signalservice::storage_record::Record::CallLink(
+                        still_signal::proto::signalservice::CallLinkRecord {
+                            root_key: invalid_rk,
+                            admin_passkey: vec![0xBB; 16],
+                            deleted_at_timestamp_ms: 999, // invalid: deleted + non-empty adminPasskey
+                        },
+                    ),
+                ),
+            },
+        ];
+        crate::directory::apply_storage_records(&engine.store, &records, 5).unwrap();
+        let links = engine.list_call_links().unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].root_key, valid_rk);
+        assert_eq!(links[0].admin_passkey.as_deref(), Some(&[0xAA; 16][..]));
+
+        // Revoking removes it from active list.
+        engine.revoke_call_link(&links[0].room_id).unwrap();
+        assert!(engine.list_call_links().unwrap().is_empty());
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

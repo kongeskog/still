@@ -11,6 +11,7 @@
 
 pub mod account;
 pub mod attachments;
+pub mod call_links;
 pub mod chats;
 pub mod protocol;
 pub mod schema;
@@ -24,6 +25,7 @@ use zeroize::Zeroizing;
 
 pub use account::AccountDao;
 pub use attachments::AttachmentVault;
+pub use call_links::{CallLinkDao, CallLinkRow};
 pub use chats::{ChatDao, EnvelopeDao};
 pub use protocol::{PreKeyDao, SignalProtocolStore};
 
@@ -930,5 +932,127 @@ mod tests {
             drop(store);
             cleanup_db(&db_path);
         });
+    }
+
+    #[test]
+    fn v12_to_v13_migration_is_additive_and_preserves_all_existing_rows() {
+        let path = temp_path("v12-to-v13");
+        let mut key = [0u8; DB_KEY_LEN];
+        rand::rng().fill_bytes(&mut key);
+
+        // Create an encrypted v12 database (no `call_link` table) with real account & message data.
+        {
+            let _ = still_sqlite3mc::sqlite_version_number();
+            let conn = Connection::open(&path).unwrap();
+            apply_pq_symmetric_key(&conn, &key).unwrap();
+            schema::init_legacy_v12_schema_for_test(&conn).unwrap();
+            AccountDao::new(&conn)
+                .put_str(account::keys::ACI, "11111111-1111-1111-1111-111111111111")
+                .unwrap();
+            let chats = ChatDao::new(&conn);
+            let rid = chats
+                .insert_recipient(&RecipientRow {
+                    id: 0,
+                    aci: Some("22222222-2222-2222-2222-222222222222".into()),
+                    pni: None,
+                    e164: None,
+                    name: Some("Preserved Contact".into()),
+                    profile_key: None,
+                    profile_name: None,
+                    profile_fetched_at: 0,
+                    expire_timer_version: 0,
+                })
+                .unwrap();
+            let tid = chats
+                .insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: Some(rid),
+                    group_id: None,
+                    group_master_key: None,
+                    title: None,
+                    last_message_at: 100,
+                    snippet: Some("Important history".into()),
+                    unread: 0,
+                    expire_timer: 0,
+                    group_revision: -1,
+                    can_edit: false,
+                    muted: false,
+                    pinned: false,
+                    blocked: false,
+                    archived: false,
+                })
+                .unwrap();
+            chats
+                .insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: tid,
+                    sender_id: Some(rid),
+                    sent_at: 100,
+                    received_at: 100,
+                    body: Some("Important history".into()),
+                    attachment_count: 0,
+                    status: MESSAGE_STATUS_DELIVERED,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: false,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })
+                .unwrap();
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 12);
+        }
+
+        // Open with StillStore (triggers v12 -> v13 migration).
+        let store = StillStore::open(&path, &key).expect("open & migrate v12 -> v13");
+        store
+            .with_conn(|c| {
+                let ver: i32 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                assert_eq!(ver, 13);
+                assert_eq!(
+                    AccountDao::new(c).aci()?.as_deref(),
+                    Some("11111111-1111-1111-1111-111111111111")
+                );
+                let threads = ChatDao::new(c).threads(false)?;
+                assert_eq!(threads.len(), 1);
+                assert_eq!(threads[0].snippet.as_deref(), Some("Important history"));
+
+                // Exercise CallLinkDao CRUD.
+                let links = CallLinkDao::new(c);
+                links.upsert(&CallLinkRow {
+                    room_id: "room-a".into(),
+                    root_key: vec![0x11; 21],
+                    admin_passkey: Some(vec![0xAA; 16]),
+                    name: "Sunday Standup".into(),
+                    require_approval: true,
+                    revoked: false,
+                    created_at: 1000,
+                })?;
+                // Sync merge preserves cached name & requireApproval.
+                links.upsert_from_sync("room-a", &[0x11; 21], Some(&[0xAA; 16]), false, 900)?;
+                let loaded = links.get_by_room_id("room-a")?.expect("saved call link");
+                assert_eq!(loaded.name, "Sunday Standup");
+                assert!(loaded.require_approval);
+                assert_eq!(loaded.admin_passkey.as_deref(), Some([0xAA; 16].as_slice()));
+                assert_eq!(links.list_active()?.len(), 1);
+
+                // Revoking clears admin_passkey and hides from list_active.
+                links.mark_revoked("room-a")?;
+                assert!(links.list_active()?.is_empty());
+                let revoked = links.get_by_room_id("room-a")?.unwrap();
+                assert!(revoked.revoked);
+                assert!(revoked.admin_passkey.is_none());
+                Ok(())
+            })
+            .unwrap();
+
+        drop(store);
+        cleanup_db(&path);
     }
 }

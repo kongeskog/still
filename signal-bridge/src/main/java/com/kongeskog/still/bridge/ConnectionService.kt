@@ -253,7 +253,7 @@ internal object Notifier {
         val statusText = when (call.phase) {
             CallPhase.Calling -> context.getString(R.string.call_calling)
             CallPhase.Ringing -> context.getString(R.string.call_ringing)
-            CallPhase.Connecting -> context.getString(R.string.call_connecting)
+            CallPhase.Connecting, CallPhase.WaitingApproval -> context.getString(R.string.call_connecting)
             else -> context.getString(R.string.ongoing_call)
         }
         val builder = Notification.Builder(context, ONGOING_CALL_CHANNEL)

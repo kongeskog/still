@@ -48,4 +48,9 @@
     <string name="app_only_main_device_can_link">Nur das Hauptgerät kann ein weiteres Gerät koppeln.</string>
     <string name="app_linking_failed">Koppeln fehlgeschlagen.</string>
     <string name="app_linking_failed_reason">Koppeln fehlgeschlagen (%1$s).</string>
+    <string name="app_waiting_approval">Warte auf Einlass…</string>
+    <string name="app_incoming_group_call">Eingehender Gruppenanruf…</string>
+    <string name="app_group_call_subtitle">Gruppen-Sprachanruf</string>
+    <string name="app_call_link_subtitle">Signal-Anruflink</string>
+    <string name="app_call_name">Anrufname</string>
 </resources>
