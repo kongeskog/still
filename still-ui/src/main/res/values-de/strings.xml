@@ -70,7 +70,7 @@
     <string name="number">Nummer</string>
     <string name="open">Öffnen</string>
     <string name="photo">Foto</string>
-    <string name="pin">Anheften</string>
+    <string name="pin">Fixieren</string>
     <string name="play">Abspielen</string>
     <string name="privacy">Privatsphäre</string>
     <string name="read_receipts">Lesebestätigungen</string>
@@ -125,4 +125,10 @@
     <string name="bluetooth">Bluetooth</string>
     <string name="headset">Kopfhörer</string>
     <string name="return_to_call">Zurück zum Anruf</string>
+    <string name="mark_read">Als gelesen markieren</string>
+    <string name="mark_unread">Als ungelesen markieren</string>
+    <string name="pin_chat">Fixieren</string>
+    <string name="unpin_chat">Lösen</string>
+    <string name="unarchive">Dearchivieren</string>
+    <string name="delete">Löschen</string>
 </resources>

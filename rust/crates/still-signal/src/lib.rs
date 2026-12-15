@@ -12,6 +12,7 @@ pub mod messages;
 pub mod proto;
 pub mod provisioning;
 pub mod registration;
+pub mod storage_pins;
 pub mod transport;
 
 use libsignal_account_keys::AccountEntropyPool;

@@ -77,6 +77,7 @@ import kotlinx.coroutines.launch
 data class ThreadItem(val id: Long, val title: String, val snippet: String, val time: String, val unread: Int)
 
 /** The conversation list, laid out like the list in Messages. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ConversationListScreen(
     threads: List<ThreadItem>, status: String?, onOpen: (Long) -> Unit, onNew: () -> Unit, onSettings: () -> Unit, onSearch: () -> Unit = {},
@@ -86,7 +87,10 @@ fun ConversationListScreen(
     onBack: (() -> Unit)? = null,
     /** Optional tap action for actionable status bars (e.g. "Signed out by Signal. Link again."). */
     onStatusClick: (() -> Unit)? = null,
+    /** A long press on a conversation: what can be done with it. */
+    onLongPress: (Long) -> Unit = {},
 ) {
+    val haptics = LocalHapticFeedback.current
     Screen(if (onBack != null) stringResource(R.string.archived) else "Still", onBack, actions = {
         if (onBack == null) {
             BarAction(Icons.Search, stringResource(R.string.search), onSearch)
@@ -104,7 +108,17 @@ fun ConversationListScreen(
                     val thread = threads[i]
                     val unread = thread.unread > 0
                     Column(
-                        Modifier.fillMaxWidth().height(72.dp).clickable { onOpen(thread.id) }.padding(horizontal = 16.dp),
+                        Modifier
+                            .fillMaxWidth()
+                            .height(72.dp)
+                            .combinedClickable(
+                                onClick = { onOpen(thread.id) },
+                                onLongClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onLongPress(thread.id)
+                                },
+                            )
+                            .padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.Center,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -564,6 +578,29 @@ fun MessageScreen(
         if (state.canCopy) ListRow(stringResource(R.string.copy), onClick = onCopy)
         ListRow(stringResource(R.string.delete_for_me), onClick = onDeleteForMe)
         if (state.own && state.canWrite) ListRow(stringResource(R.string.delete_for_everyone), onClick = onDeleteForEveryone)
+    }
+}
+
+data class ChatActionsUi(val title: String, val unread: Boolean, val pinned: Boolean, val archived: Boolean)
+
+/**
+ * What can be done with a conversation from the list, as Signal offers on a long press. A full
+ * screen, not a pop-up: overlays ghost on this display. In the archive, as in Signal, only taking
+ * it out and deleting are offered.
+ */
+@Composable
+fun ChatActionsScreen(
+    state: ChatActionsUi, onBack: () -> Unit,
+    onRead: (Boolean) -> Unit, onPin: (Boolean) -> Unit, onArchive: (Boolean) -> Unit, onDelete: () -> Unit,
+) {
+    var deleting by remember { mutableStateOf(false) }
+    Screen(state.title, onBack) {
+        if (!state.archived) {
+            ListRow(stringResource(if (state.unread) R.string.mark_read else R.string.mark_unread), onClick = { onRead(state.unread) })
+            ListRow(stringResource(if (state.pinned) R.string.unpin_chat else R.string.pin_chat), onClick = { onPin(!state.pinned) })
+        }
+        ListRow(stringResource(if (state.archived) R.string.unarchive else R.string.archive), onClick = { onArchive(!state.archived) })
+        ListRow(stringResource(if (deleting) R.string.tap_again_to_delete else R.string.delete), onClick = { if (deleting) onDelete() else deleting = true })
     }
 }
 

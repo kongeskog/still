@@ -130,6 +130,8 @@ pub trait EventSink: Send + Sync {
     ) {
     }
     fn on_contacts_sync(&self, _attachment_pointer_proto: Vec<u8>) {}
+    /// Another device changed the account's Storage Service (a pin, an archived chat, a contact).
+    fn on_storage_changed(&self) {}
     fn on_messages_filed(&self) {}
 }
 

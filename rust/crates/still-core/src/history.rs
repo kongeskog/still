@@ -552,8 +552,10 @@ fn import_chat(
 
     chats.insert(id, thread_id);
     dao.set_archived(thread_id, c.u64(3) == Some(1))?;
-    if c.has(4) {
-        dao.set_pinned(thread_id, true)?;
+    match c.u64(4) {
+        Some(order) if order > 0 => dao.set_pin_position(thread_id, order as i64)?,
+        Some(_) => dao.set_pinned(thread_id, true)?,
+        None => {}
     }
     if target.thread_id.is_none() {
         let secs = (c.u64(5).unwrap_or(0) / 1000) as i32;

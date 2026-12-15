@@ -780,6 +780,41 @@ mod tests {
                 let unread = chats.mark_thread_read(tid, 2000)?;
                 assert_eq!(unread.len(), 1);
                 assert_eq!(chats.delete_expired(62_000)?, 1);
+
+                // "Mark unread" shows the conversation as unread without touching its messages;
+                // the next message gives it the real count again, and reading clears it.
+                let thread_unread =
+                    |chats: &ChatDao<'_>| chats.thread(tid).map(|t| t.unwrap().unread);
+                chats.mark_thread_unread(tid)?;
+                assert_eq!(thread_unread(&chats)?, 1);
+                assert!(chats.mark_thread_read(tid, 63_000)?.is_empty());
+                assert_eq!(thread_unread(&chats)?, 0);
+                chats.mark_thread_unread(tid)?;
+                chats.insert_message(&MessageRow {
+                    id: 0,
+                    thread_id: tid,
+                    sender_id: Some(rid),
+                    sent_at: 64_000,
+                    received_at: 64_001,
+                    body: Some("Still there?".into()),
+                    attachment_count: 0,
+                    status: MESSAGE_STATUS_DELIVERED,
+                    expires_in: 0,
+                    expire_started_at: None,
+                    unread: true,
+                    quote_text: None,
+                    quote_author_id: None,
+                    edited: false,
+                    quote_sent_at: None,
+                    kind: MESSAGE_KIND_NORMAL,
+                    revision_at: None,
+                })?;
+                chats.touch_thread(tid, 64_000, Some("Still there?"), 1)?;
+                assert_eq!(thread_unread(&chats)?, 1);
+                chats.mark_thread_unread(tid)?;
+                assert_eq!(thread_unread(&chats)?, 1);
+                assert_eq!(chats.mark_thread_read(tid, 65_000)?.len(), 1);
+                assert_eq!(thread_unread(&chats)?, 0);
                 Ok(())
             })
             .unwrap();
@@ -916,6 +951,27 @@ mod tests {
                         blocked: false,
                         archived: false,
                     })?;
+                    for sent_at in [5000, 2000] {
+                        dao.insert_message(&MessageRow {
+                            id: 0,
+                            thread_id: tid,
+                            sender_id: Some(rid),
+                            sent_at,
+                            received_at: sent_at,
+                            body: None,
+                            attachment_count: 0,
+                            status: MESSAGE_STATUS_DELIVERED,
+                            expires_in: 0,
+                            expire_started_at: None,
+                            unread: true,
+                            quote_text: None,
+                            quote_author_id: None,
+                            edited: false,
+                            quote_sent_at: None,
+                            kind: MESSAGE_KIND_NORMAL,
+                            revision_at: None,
+                        })?;
+                    }
                     dao.touch_thread(tid, 5000, Some("Newest"), 1)?;
                     dao.touch_thread(tid, 2000, Some("Older"), 1)?;
                     let t = dao.thread(tid)?.unwrap();

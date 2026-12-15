@@ -127,6 +127,13 @@ pub struct AttachmentRow {
     pub local_path: Option<String>,
 }
 
+/// A mark of a conversation that the Storage Service keeps for every device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flag {
+    Archived = 0,
+    MarkedUnread = 1,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchRow {
     pub message_id: i64,
@@ -406,11 +413,17 @@ impl<'a> ChatDao<'a> {
             "UPDATE thread
              SET lastMessageAt = CASE WHEN ?1 >= lastMessageAt THEN ?1 ELSE lastMessageAt END,
                  snippet = CASE WHEN ?1 >= lastMessageAt THEN ?2 ELSE snippet END,
-                 unread = unread + ?3,
+                 unread = CASE WHEN ?3 > 0
+                     THEN (SELECT COUNT(*) FROM message WHERE threadId = ?4 AND unread = 1)
+                     ELSE unread END,
                  archived = CASE WHEN ?3 > 0 THEN 0 ELSE archived END
              WHERE id = ?4",
             params![at, snippet, unread_delta, id],
         )?;
+        // A message ends "marked unread", as in Signal: the conversation shows its real count.
+        if unread_delta > 0 {
+            self.clear_marked_unread(id)?;
+        }
         Ok(())
     }
 
@@ -421,8 +434,8 @@ impl<'a> ChatDao<'a> {
                     r.aci, r.e164, COALESCE(r.name, r.profileName) AS name
              FROM thread t
              LEFT JOIN recipient r ON r.id = t.recipientId
-             WHERE t.archived = ?1 AND (t.lastMessageAt > 0 OR t.groupId IS NOT NULL OR t.pinned = 1)
-             ORDER BY t.pinned DESC, t.lastMessageAt DESC, t.title COLLATE NOCASE",
+             WHERE t.archived = ?1 AND (t.lastMessageAt > 0 OR t.groupId IS NOT NULL OR t.pinned != 0)
+             ORDER BY t.pinned = 0, t.pinned, t.lastMessageAt DESC, t.title COLLATE NOCASE",
         )?;
         let rows = stmt
             .query_map([archived as i32], row_to_thread_list)?
@@ -438,12 +451,40 @@ impl<'a> ChatDao<'a> {
         Ok(())
     }
 
+    /// Pins a conversation after the ones pinned already, as Signal does, or unpins it.
+    /// `pinned` holds the position among the pins, counted from 1; 0 means not pinned.
     pub fn set_pinned(&self, id: i64, pinned: bool) -> Result<()> {
+        if pinned {
+            self.conn.execute(
+                "UPDATE thread SET pinned = (SELECT COALESCE(MAX(pinned), 0) + 1 FROM thread)
+                 WHERE id = ?1 AND pinned = 0",
+                [id],
+            )?;
+        } else {
+            self.conn
+                .execute("UPDATE thread SET pinned = 0 WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    /// Pins a conversation at `position` among the pins, counted from 1.
+    pub fn set_pin_position(&self, id: i64, position: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE thread SET pinned = ?1 WHERE id = ?2",
-            params![pinned as i32, id],
+            params![position.max(1), id],
         )?;
         Ok(())
+    }
+
+    /// The pinned conversations, in the order they are shown.
+    pub fn pinned_thread_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM thread WHERE pinned != 0 ORDER BY pinned, lastMessageAt DESC, id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn set_blocked(&self, id: i64, blocked: bool) -> Result<()> {
@@ -678,6 +719,7 @@ impl<'a> ChatDao<'a> {
         )?;
         self.conn
             .execute("UPDATE thread SET unread = 0 WHERE id = ?1", [thread_id])?;
+        self.clear_marked_unread(thread_id)?;
         Ok(unread)
     }
 
@@ -818,6 +860,7 @@ impl<'a> ChatDao<'a> {
             "UPDATE thread SET lastMessageAt = 0, snippet = NULL, unread = 0 WHERE id = ?1",
             [thread_id],
         )?;
+        self.clear_marked_unread(thread_id)?;
         Ok(())
     }
 
@@ -856,11 +899,115 @@ impl<'a> ChatDao<'a> {
         )?)
     }
 
+    /// Shows a conversation as unread without touching its messages, as Signal's "Mark unread"
+    /// does: it counts as one until it is read or a message arrives. Returns whether that is new,
+    /// and so for the account to learn.
+    pub fn mark_thread_unread(&self, thread_id: i64) -> Result<bool> {
+        if self.is_marked_unread(thread_id)? {
+            return Ok(false);
+        }
+        self.set_marked_unread(thread_id, true)?;
+        self.add_pending_flag(thread_id, Flag::MarkedUnread, true)?;
+        Ok(true)
+    }
+
+    /// Ends "marked unread" because the conversation was read or written to; the account learns
+    /// of it. Returns whether it was marked.
+    pub fn clear_marked_unread(&self, thread_id: i64) -> Result<bool> {
+        if !self.is_marked_unread(thread_id)? {
+            return Ok(false);
+        }
+        self.set_marked_unread(thread_id, false)?;
+        self.add_pending_flag(thread_id, Flag::MarkedUnread, false)?;
+        Ok(true)
+    }
+
+    pub fn is_marked_unread(&self, thread_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM marked_unread WHERE threadId = ?1)",
+            [thread_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Sets the mark without telling the account, for marks that come from it. A marked
+    /// conversation counts as at least one unread; an unmarked one counts its unread messages.
+    pub fn set_marked_unread(&self, thread_id: i64, marked: bool) -> Result<()> {
+        if marked {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO marked_unread (threadId) VALUES (?1)",
+                [thread_id],
+            )?;
+            self.conn.execute(
+                "UPDATE thread SET unread = 1 WHERE id = ?1 AND unread = 0",
+                [thread_id],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM marked_unread WHERE threadId = ?1", [thread_id])?;
+            let left = self.count_unread(thread_id)?;
+            self.conn.execute(
+                "UPDATE thread SET unread = ?1 WHERE id = ?2",
+                params![left, thread_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Sets the count of unread messages; a conversation marked unread keeps at least one.
     pub fn set_thread_unread(&self, thread_id: i64, unread: i32) -> Result<()> {
         self.conn.execute(
-            "UPDATE thread SET unread = ?1 WHERE id = ?2",
+            "UPDATE thread
+             SET unread = MAX(?1, EXISTS(SELECT 1 FROM marked_unread WHERE threadId = ?2))
+             WHERE id = ?2",
             params![unread, thread_id],
         )?;
+        Ok(())
+    }
+
+    /// Notes that the account still has to learn about an archived or unread mark set here.
+    pub fn add_pending_flag(&self, thread_id: i64, flag: Flag, value: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pending_flag (threadId, flag, value) VALUES (?1, ?2, ?3)",
+            params![thread_id, flag as i32, value as i32],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_flags(&self) -> Result<Vec<(i64, Flag, bool)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT threadId, flag, value FROM pending_flag ORDER BY threadId, flag")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let flag = if r.get::<_, i32>(1)? == Flag::Archived as i32 {
+                    Flag::Archived
+                } else {
+                    Flag::MarkedUnread
+                };
+                Ok((r.get(0)?, flag, r.get::<_, i32>(2)? != 0))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forgets a pending mark, unless it was changed again in the meantime.
+    pub fn remove_pending_flag(&self, thread_id: i64, flag: Flag, value: bool) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_flag WHERE threadId = ?1 AND flag = ?2 AND value = ?3",
+            params![thread_id, flag as i32, value as i32],
+        )?;
+        Ok(())
+    }
+
+    /// Puts marks changed here back over the ones just read from the account.
+    pub fn reapply_pending_flags(&self) -> Result<()> {
+        for (thread_id, flag, value) in self.pending_flags()? {
+            match flag {
+                Flag::Archived => self.set_archived(thread_id, value)?,
+                Flag::MarkedUnread => self.set_marked_unread(thread_id, value)?,
+            }
+        }
         Ok(())
     }
 
@@ -975,6 +1122,48 @@ impl<'a> ChatDao<'a> {
 
     pub fn clear_pins(&self) -> Result<()> {
         self.conn.execute("UPDATE thread SET pinned = 0", [])?;
+        Ok(())
+    }
+
+    /// Notes that the account still has to learn about a pin set or removed here.
+    pub fn add_pending_pin(&self, thread_id: i64, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO pending_pin (threadId, pinned) VALUES (?1, ?2)",
+            params![thread_id, pinned as i32],
+        )?;
+        Ok(())
+    }
+
+    /// Pins changed here and not yet in the account: unpins first, then pins in the order
+    /// they are shown, so the account gets them in that order too.
+    pub fn pending_pins(&self) -> Result<Vec<(i64, bool)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.threadId, p.pinned FROM pending_pin p
+             LEFT JOIN thread t ON t.id = p.threadId
+             ORDER BY COALESCE(t.pinned, 0), t.lastMessageAt DESC, p.threadId",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, i32>(1)? != 0)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Forgets a pending pin, unless it was changed again in the meantime.
+    pub fn remove_pending_pin(&self, thread_id: i64, pinned: bool) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_pin WHERE threadId = ?1 AND pinned = ?2",
+            params![thread_id, pinned as i32],
+        )?;
+        Ok(())
+    }
+
+    /// Puts pins changed here back over the ones just read from the account. `pending` is
+    /// what [`Self::pending_pins`] gave before the read, so new pins keep their order and go
+    /// after the account's.
+    pub fn reapply_pending_pins(&self, pending: &[(i64, bool)]) -> Result<()> {
+        for &(thread_id, pinned) in pending {
+            self.set_pinned(thread_id, pinned)?;
+        }
         Ok(())
     }
 

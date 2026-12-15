@@ -873,6 +873,23 @@ impl SendQueue {
         self.send_sync_content(auth_ws, now, &sync, false).await == SendAttempt::Sent
     }
 
+    /// Tells our other devices to read the Storage Service again.
+    pub async fn announce_storage_change(&self, auth_ws: &ChatConnection) {
+        let sync = Content {
+            content: Some(content::Content::SyncMessage(SyncMessage {
+                content: Some(sync_message::Content::FetchLatest(
+                    sync_message::FetchLatest {
+                        r#type: Some(sync_message::fetch_latest::Type::StorageManifest as i32),
+                    },
+                )),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let now = now_millis() as u64;
+        let _ = self.send_sync_content(auth_ws, now, &sync, false).await;
+    }
+
     /// Sends a 1:1 RingRTC call signaling message (`CallMessage`) to `remote_aci`.
     pub async fn send_call_message(
         &self,

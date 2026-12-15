@@ -1,7 +1,8 @@
-//! Contact, profile, and group metadata synchronization (read-only toward Signal's servers).
+//! Contact, profile, and group metadata synchronization.
 //!
 //! Port of Kotlin `Names.kt`:
-//! - Read-only Storage Service sync (contacts, Groups v2 master keys, blocked/archived/pinned state)
+//! - Storage Service sync (contacts, Groups v2 master keys, blocked/archived/unread/pinned state);
+//!   read-only except for pins and archived or unread marks changed here
 //! - Profile name fetch & decryption (using contact `ProfileKey`s, 30-day refresh cadence)
 //! - Groups v2 state fetch & decryption (daily ZK credentials, title, members, timer, `canEdit`)
 
@@ -28,10 +29,13 @@ use still_signal::proto::groups as gp;
 use still_signal::proto::signalservice::{
     AttachmentPointer, StorageRecord, account_record, attachment_pointer, storage_record,
 };
+use still_signal::storage_pins::{
+    FlagChange, FlagTarget, PinChange, PinOutcome, PinTarget, SignalStorage, change_storage,
+};
 use still_signal::transport::SignalTransport;
 use still_store::StillStore;
 use still_store::account::{AccountDao, keys};
-use still_store::chats::{ChatDao, RecipientRow, ThreadRow};
+use still_store::chats::{ChatDao, Flag, RecipientRow, ThreadRow};
 use tokio::sync::Mutex;
 use zkgroup::auth::AuthCredentialWithPniResponse;
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
@@ -44,6 +48,7 @@ const CONTACTS_MAX_AGE_MS: i64 = 7 * 24 * 3600 * 1000;
 const MAX_CONTACTS_SIZE: usize = 50 * 1024 * 1024;
 const PROFILE_MAX_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
 const STORAGE_CHECK_EVERY_MS: i64 = 6 * 3600 * 1000;
+const PINS_RETRY_AFTER_MS: i64 = 5 * 60 * 1000;
 // ManifestRecord.Identifier.Type
 const TYPE_CONTACT: i32 = 1;
 const TYPE_GROUP_V2: i32 = 3;
@@ -56,11 +61,15 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Manages read-only Storage Service, Profile, and Groups v2 synchronization.
+/// Manages Storage Service, Profile, and Groups v2 synchronization.
 pub struct Directory {
     store: StillStore,
     transport: Arc<SignalTransport>,
     last_storage_check_ms: AtomicI64,
+    /// Another device announced a change that has not been read yet.
+    storage_changed: AtomicBool,
+    /// Pins are not sent again before this time, after an attempt failed.
+    pins_retry_at_ms: AtomicI64,
     refresh_in_flight: AtomicBool,
     refresh_pending: AtomicBool,
     credentials: Mutex<Option<HashMap<u64, AuthCredentialWithPniResponse>>>,
@@ -72,15 +81,17 @@ impl Directory {
             store,
             transport,
             last_storage_check_ms: AtomicI64::new(0),
+            storage_changed: AtomicBool::new(false),
+            pins_retry_at_ms: AtomicI64::new(0),
             refresh_in_flight: AtomicBool::new(false),
             refresh_pending: AtomicBool::new(false),
             credentials: Mutex::new(None),
         }
     }
 
-    /// Runs a single-flight best-effort refresh pass: read-only Storage Service (if due),
+    /// Runs a single-flight best-effort refresh pass: Storage Service (if due), pins changed here,
     /// unfetched Groups v2, and stale/missing Profiles. Logs categories/counts only — never PII.
-    pub async fn refresh(&self, auth_ws: &ChatConnection) {
+    pub async fn refresh(&self, send_queue: &SendQueue, auth_ws: &ChatConnection) {
         if self
             .refresh_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -102,6 +113,11 @@ impl Directory {
             if let Err(e) = self.refresh_storage_if_due(auth_ws).await {
                 log::warn!("storage sync failed: {}", error_category(&e));
             }
+            if let Err(e) = self.send_pending_changes(send_queue, auth_ws).await {
+                log::warn!("pin sync failed: {}", error_category(&e));
+                self.pins_retry_at_ms
+                    .store(now_millis() + PINS_RETRY_AFTER_MS, Ordering::Relaxed);
+            }
             if let Err(e) = self.refresh_groups(auth_ws).await {
                 log::warn!("group refresh failed: {}", error_category(&e));
             }
@@ -114,16 +130,34 @@ impl Directory {
         }
     }
 
-    /// Reads Signal's Storage Service if at least 6 hours have elapsed since the last check.
-    ///
-    /// **Strictly read-only:** Still never writes back to Storage Service.
+    /// Makes the next refresh read the Storage Service, however recent the last check was.
+    pub fn note_storage_changed(&self) {
+        self.storage_changed.store(true, Ordering::Release);
+    }
+
+    /// Whether the Storage Service should be read now. Takes the announced change, so that one
+    /// arriving during the read counts for the next pass.
+    fn take_storage_due(&self, now: i64) -> bool {
+        let announced = self.storage_changed.swap(false, Ordering::AcqRel);
+        let last = self.last_storage_check_ms.load(Ordering::Relaxed);
+        announced || last <= 0 || now.saturating_sub(last) >= STORAGE_CHECK_EVERY_MS
+    }
+
+    /// Reads Signal's Storage Service when another device announced a change, or if at least
+    /// 6 hours have elapsed since the last check.
     pub async fn refresh_storage_if_due(&self, auth_ws: &ChatConnection) -> Result<()> {
         let now = now_millis();
-        let last = self.last_storage_check_ms.load(Ordering::Relaxed);
-        if last > 0 && now.saturating_sub(last) < STORAGE_CHECK_EVERY_MS {
+        if !self.take_storage_due(now) {
             return Ok(());
         }
+        let read = self.read_storage(auth_ws, now).await;
+        if read.is_err() {
+            self.note_storage_changed(); // try again on the next refresh
+        }
+        read
+    }
 
+    async fn read_storage(&self, auth_ws: &ChatConnection, now: i64) -> Result<()> {
         let (master_key, stored_version) = self.store.with_conn(|conn| {
             let acct = AccountDao::new(conn);
             Ok((acct.master_key()?, acct.get_i64(keys::STORAGE_VERSION)?))
@@ -166,6 +200,65 @@ impl Directory {
             "Read {contacts} contacts and {groups} groups from storage service (v{})",
             manifest.version
         );
+        Ok(())
+    }
+
+    /// Lets the next refresh send pending pins and marks, even if an attempt failed just now.
+    pub fn retry_pins_now(&self) {
+        self.pins_retry_at_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Writes pins and archived or unread marks changed on this device to the account and tells
+    /// the other devices. This is all that Still ever writes to the Storage Service.
+    async fn send_pending_changes(
+        &self,
+        send_queue: &SendQueue,
+        auth_ws: &ChatConnection,
+    ) -> Result<()> {
+        if now_millis() < self.pins_retry_at_ms.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let (pending, changes) = pending_pin_changes(&self.store)?;
+        let (pending_flags, flags) = pending_flag_changes(&self.store)?;
+        if pending.is_empty() && pending_flags.is_empty() {
+            return Ok(());
+        }
+        if !changes.is_empty() || !flags.is_empty() {
+            let (master_key, device_id) = self.store.with_conn(|conn| {
+                let acct = AccountDao::new(conn);
+                Ok((acct.master_key()?, acct.device_id()?))
+            })?;
+            let Some(master_key) = master_key else {
+                return Err(SignalError::Config("no key for the storage service").into());
+            };
+            let storage_key = StorageKey::from_master_key(*master_key);
+            let auth = fetch_storage_auth(auth_ws).await?;
+            let remote = SignalStorage {
+                transport: &self.transport,
+                auth_header: &auth,
+            };
+            let outcome =
+                change_storage(&remote, &storage_key, device_id, &changes, &flags).await?;
+            if let PinOutcome::Written { previous, version } = outcome {
+                log::info!("Wrote pins and marks to storage service (v{version})");
+                if !note_own_write(&self.store, previous, version)? {
+                    // Another device wrote before us; read what it changed.
+                    self.note_storage_changed();
+                    self.refresh_pending.store(true, Ordering::Release);
+                }
+                send_queue.announce_storage_change(auth_ws).await;
+            }
+        }
+        self.store.with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            for (thread_id, pinned) in pending {
+                dao.remove_pending_pin(thread_id, pinned)?;
+            }
+            for (thread_id, flag, value) in pending_flags {
+                dao.remove_pending_flag(thread_id, flag, value)?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -695,8 +788,96 @@ impl Directory {
     }
 }
 
-/// Applies decrypted read-only Storage Service records atomically into the local database
-/// (contacts, Groups v2 threads, blocked/archived flags, pinned conversations, and `storage.version`).
+/// Conversations pinned (`true`) or unpinned here that the account does not know of yet.
+type PendingPins = Vec<(i64, bool)>;
+
+/// The pins changed here, as stored and as the Storage Service names them. A conversation that it
+/// has no name for (a contact without an ACI) is missing from the second list.
+fn pending_pin_changes(store: &StillStore) -> Result<(PendingPins, Vec<PinChange>)> {
+    Ok(store.with_conn(|conn| {
+        let dao = ChatDao::new(conn);
+        let pending = dao.pending_pins()?;
+        let mut changes = Vec::with_capacity(pending.len());
+        for &(thread_id, pinned) in &pending {
+            let Some(thread) = dao.thread(thread_id)? else {
+                continue;
+            };
+            let target = if let Some(key) = thread.group_master_key {
+                key.try_into()
+                    .ok()
+                    .map(|master_key| PinTarget::Group { master_key })
+            } else if let Some(id) = thread.recipient_id {
+                dao.recipient(id)?.and_then(|r| {
+                    let aci = parse_aci(r.aci.as_deref(), None)?;
+                    Some(PinTarget::Contact { aci, e164: r.e164 })
+                })
+            } else {
+                None
+            };
+            changes.extend(target.map(|target| PinChange { target, pinned }));
+        }
+        Ok((pending, changes))
+    })?)
+}
+
+/// Archived and unread marks changed here that the account does not know of yet.
+type PendingFlags = Vec<(i64, Flag, bool)>;
+
+/// The archived and unread marks changed here, as stored and as the Storage Service names them.
+/// Note to Self keeps them in the account record. A conversation that the service has no name
+/// for (a contact without an ACI) is missing from the second list.
+fn pending_flag_changes(store: &StillStore) -> Result<(PendingFlags, Vec<FlagChange>)> {
+    Ok(store.with_conn(|conn| {
+        let dao = ChatDao::new(conn);
+        let self_aci = AccountDao::new(conn).aci()?;
+        let pending = dao.pending_flags()?;
+        let mut changes = Vec::with_capacity(pending.len());
+        for &(thread_id, flag, value) in &pending {
+            let Some(thread) = dao.thread(thread_id)? else {
+                continue;
+            };
+            let target = if let Some(key) = thread.group_master_key {
+                key.try_into()
+                    .ok()
+                    .map(|master_key| FlagTarget::Conversation(PinTarget::Group { master_key }))
+            } else if let Some(id) = thread.recipient_id {
+                dao.recipient(id)?.and_then(|r| {
+                    let aci = parse_aci(r.aci.as_deref(), None)?;
+                    Some(if r.aci.is_some() && r.aci == self_aci {
+                        FlagTarget::NoteToSelf
+                    } else {
+                        FlagTarget::Conversation(PinTarget::Contact { aci, e164: r.e164 })
+                    })
+                })
+            } else {
+                None
+            };
+            changes.extend(target.map(|target| FlagChange {
+                target,
+                archived: (flag == Flag::Archived).then_some(value),
+                marked_unread: (flag == Flag::MarkedUnread).then_some(value),
+            }));
+        }
+        Ok((pending, changes))
+    })?)
+}
+
+/// Remembers that this device wrote `version`, so that it is not read back. Returns `false` if
+/// `previous` had changes that were not read yet.
+fn note_own_write(store: &StillStore, previous: u64, version: u64) -> Result<bool> {
+    Ok(store.transaction(|conn| {
+        let acct = AccountDao::new(conn);
+        let up_to_date = acct.get_i64(keys::STORAGE_VERSION)? == Some(previous as i64);
+        if up_to_date {
+            acct.put_i64(keys::STORAGE_VERSION, version as i64)?;
+        }
+        Ok(up_to_date)
+    })?)
+}
+
+/// Applies decrypted Storage Service records atomically into the local database (contacts,
+/// Groups v2 threads, blocked/archived/unread marks, pinned conversations, and `storage.version`).
+/// Marks and pins changed here and not yet written win over what was read, as in Molly.
 pub fn apply_storage_records(
     store: &StillStore,
     records: &[StorageRecord],
@@ -738,6 +919,7 @@ pub fn apply_storage_records(
                     if let Some(thread) = dao.thread_by_recipient(id)? {
                         dao.set_blocked(thread.id, c.blocked)?;
                         dao.set_archived(thread.id, c.archived)?;
+                        dao.set_marked_unread(thread.id, c.marked_unread)?;
                     } else if c.blocked {
                         dao.insert_thread(&ThreadRow {
                             id: 0,
@@ -767,6 +949,7 @@ pub fn apply_storage_records(
                     if let Some(existing) = dao.thread_by_group(&group_id)? {
                         dao.set_blocked(existing.id, g.blocked)?;
                         dao.set_archived(existing.id, g.archived)?;
+                        dao.set_marked_unread(existing.id, g.marked_unread)?;
                     } else {
                         dao.insert_thread(&ThreadRow {
                             id: 0,
@@ -797,7 +980,17 @@ pub fn apply_storage_records(
             Some(storage_record::Record::Account(a)) => Some(a),
             _ => None,
         }) {
+            // Note to Self keeps its marks in the account record.
+            if let Some(aci) = AccountDao::new(conn).aci()?
+                && let Some(thread_id) = dao.thread_id_by_aci(&aci)?
+            {
+                dao.set_archived(thread_id, account.note_to_self_archived)?;
+                dao.set_marked_unread(thread_id, account.note_to_self_marked_unread)?;
+            }
+            // Pins keep the account's order, as in Signal: the first one is shown on top.
+            let pending = dao.pending_pins()?;
             dao.clear_pins()?;
+            let mut position = 0;
             for pin in &account.pinned_conversations {
                 let tid = match pin.identifier.as_ref() {
                     Some(account_record::pinned_conversation::Identifier::GroupMasterKey(mk)) => {
@@ -839,10 +1032,13 @@ pub fn apply_storage_records(
                     _ => None,
                 };
                 if let Some(tid) = tid {
-                    dao.set_pinned(tid, true)?;
+                    position += 1;
+                    dao.set_pin_position(tid, position)?;
                 }
             }
+            dao.reapply_pending_pins(&pending)?;
         }
+        dao.reapply_pending_flags()?;
 
         AccountDao::new(conn).put_i64(keys::STORAGE_VERSION, version as i64)?;
         Ok(())
@@ -957,5 +1153,310 @@ fn error_category(e: &CoreError) -> &'static str {
     match e {
         CoreError::Store(_) => "store",
         CoreError::Signal(se) => signal_error_category(se),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDb(std::path::PathBuf);
+
+    impl TempDb {
+        fn open(name: &str) -> (Self, StillStore) {
+            let file = format!("still-{name}-{}.db", std::process::id());
+            let path = std::env::temp_dir().join(file);
+            let store = StillStore::open(&path, &[0x44; 32]).unwrap();
+            (Self(path), store)
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for end in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{end}", self.0.display()));
+            }
+        }
+    }
+
+    fn account_with_pin(aci: Aci) -> StorageRecord {
+        account_with_pins(&[aci])
+    }
+
+    fn account_with_pins(acis: &[Aci]) -> StorageRecord {
+        let pin = |aci: &Aci| account_record::PinnedConversation {
+            identifier: Some(account_record::pinned_conversation::Identifier::Contact(
+                account_record::pinned_conversation::Contact {
+                    service_id: aci.service_id_string(),
+                    ..Default::default()
+                },
+            )),
+        };
+        StorageRecord {
+            record: Some(storage_record::Record::Account(
+                still_signal::proto::signalservice::AccountRecord {
+                    pinned_conversations: acis.iter().map(pin).collect(),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    #[test]
+    fn pins_keep_the_account_order_and_new_ones_go_last() {
+        let (_db, store) = TempDb::open("pin-order");
+        let [ada, grace, alan] = [1, 2, 3].map(|b| Aci::from_uuid_bytes([b; 16]));
+        let thread_of = |aci: Aci| {
+            store
+                .with_conn(|c| ChatDao::new(c).thread_id_by_aci(&aci.service_id_string()))
+                .unwrap()
+                .unwrap()
+        };
+        let shown = || -> Vec<i64> {
+            let threads = store.with_conn(|c| ChatDao::new(c).threads(false)).unwrap();
+            threads.iter().filter(|t| t.pinned).map(|t| t.id).collect()
+        };
+
+        apply_storage_records(&store, &[account_with_pins(&[grace, ada])], 5).unwrap();
+        let (ada_id, grace_id) = (thread_of(ada), thread_of(grace));
+        // A newer message does not move a pin up.
+        store
+            .with_conn(|c| ChatDao::new(c).touch_thread(ada_id, 2_000, Some("hi"), 0))
+            .unwrap();
+        assert_eq!(shown(), [grace_id, ada_id]);
+
+        // Another device reorders the pins.
+        apply_storage_records(&store, &[account_with_pins(&[ada, grace])], 6).unwrap();
+        assert_eq!(shown(), [ada_id, grace_id]);
+
+        // Pinned here: goes last, and stays there when a read does not know it yet.
+        apply_storage_records(&store, &[account_with_pins(&[ada, grace, alan])], 7).unwrap();
+        let alan_id = thread_of(alan);
+        apply_storage_records(&store, &[account_with_pins(&[ada])], 8).unwrap();
+        store
+            .with_conn(|c| {
+                let dao = ChatDao::new(c);
+                dao.set_pinned(alan_id, true)?;
+                dao.add_pending_pin(alan_id, true)?;
+                dao.set_pinned(grace_id, true)?;
+                dao.add_pending_pin(grace_id, true)
+            })
+            .unwrap();
+        assert_eq!(shown(), [ada_id, alan_id, grace_id]);
+        apply_storage_records(&store, &[account_with_pins(&[ada])], 9).unwrap();
+        assert_eq!(shown(), [ada_id, alan_id, grace_id]);
+        let (pending, _) = pending_pin_changes(&store).unwrap();
+        assert_eq!(pending, [(alan_id, true), (grace_id, true)]);
+    }
+
+    #[test]
+    fn pins_changed_here_survive_a_read_until_the_account_has_them() {
+        let (_db, store) = TempDb::open("pins");
+        let (ada, grace) = (Aci::from_uuid_bytes([1; 16]), Aci::from_uuid_bytes([2; 16]));
+        apply_storage_records(&store, &[account_with_pin(ada)], 5).unwrap();
+        apply_storage_records(&store, &[account_with_pin(grace)], 6).unwrap();
+        let pinned = || -> Vec<i64> {
+            let threads = store.with_conn(|c| ChatDao::new(c).threads(false)).unwrap();
+            threads.iter().filter(|t| t.pinned).map(|t| t.id).collect()
+        };
+        let [grace_id] = pinned()[..] else {
+            panic!("only the pin of the last read counts");
+        };
+        let ada_id = store
+            .with_conn(|c| ChatDao::new(c).thread_id_by_aci(&ada.service_id_string()))
+            .unwrap()
+            .unwrap();
+
+        // Pinned and unpinned here, then a read that does not know it yet.
+        store
+            .with_conn(|c| {
+                let dao = ChatDao::new(c);
+                dao.add_pending_pin(ada_id, true)?;
+                dao.add_pending_pin(grace_id, false)
+            })
+            .unwrap();
+        apply_storage_records(&store, &[account_with_pin(grace)], 7).unwrap();
+        assert_eq!(pinned(), [ada_id]);
+
+        let (pending, changes) = pending_pin_changes(&store).unwrap();
+        assert_eq!(pending, [(grace_id, false), (ada_id, true)]);
+        let contact = |aci| PinTarget::Contact { aci, e164: None };
+        let change = |target, pinned| PinChange { target, pinned };
+        assert_eq!(
+            changes,
+            [change(contact(grace), false), change(contact(ada), true)]
+        );
+
+        // A pin changed again while it was being written stays pending.
+        store
+            .with_conn(|c| {
+                let dao = ChatDao::new(c);
+                dao.add_pending_pin(grace_id, true)?;
+                dao.remove_pending_pin(ada_id, true)?;
+                dao.remove_pending_pin(grace_id, false)
+            })
+            .unwrap();
+        assert_eq!(pending_pin_changes(&store).unwrap().0, [(grace_id, true)]);
+
+        // Linking again forgets what was meant for the old account.
+        store
+            .with_conn(|c| AccountDao::new(c).clear_device_protocol_tables())
+            .unwrap();
+        assert!(pending_pin_changes(&store).unwrap().0.is_empty());
+    }
+
+    fn contact_record(aci: Aci, archived: bool, marked_unread: bool) -> StorageRecord {
+        StorageRecord {
+            record: Some(storage_record::Record::Contact(
+                still_signal::proto::signalservice::ContactRecord {
+                    aci: aci.service_id_string(),
+                    archived,
+                    marked_unread,
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    #[test]
+    fn archived_and_unread_marks_follow_the_account_unless_changed_here() {
+        let (_db, store) = TempDb::open("marks");
+        let (me, ada) = (Aci::from_uuid_bytes([7; 16]), Aci::from_uuid_bytes([1; 16]));
+        store
+            .with_conn(|c| AccountDao::new(c).put_str(keys::ACI, &me.service_id_string()))
+            .unwrap();
+        // Pins make both conversations exist; Note to Self is pinned too.
+        let mut account = account_with_pin(ada);
+        if let Some(storage_record::Record::Account(a)) = account.record.as_mut() {
+            a.pinned_conversations
+                .extend(account_with_pin(me).record.and_then(|r| match r {
+                    storage_record::Record::Account(b) => Some(b.pinned_conversations[0].clone()),
+                    _ => None,
+                }));
+            a.note_to_self_marked_unread = true;
+        }
+        apply_storage_records(&store, &[account.clone()], 5).unwrap();
+        apply_storage_records(
+            &store,
+            &[contact_record(ada, true, true), account.clone()],
+            6,
+        )
+        .unwrap();
+        let id_of = |aci: Aci| {
+            store
+                .with_conn(|c| ChatDao::new(c).thread_id_by_aci(&aci.service_id_string()))
+                .unwrap()
+                .unwrap()
+        };
+        let (ada_id, me_id) = (id_of(ada), id_of(me));
+        let state = |id| {
+            store
+                .with_conn(|c| {
+                    let dao = ChatDao::new(c);
+                    let t = dao.thread(id)?.unwrap();
+                    Ok((t.archived, t.unread, dao.is_marked_unread(id)?))
+                })
+                .unwrap()
+        };
+        assert_eq!(state(ada_id), (true, 1, true));
+        assert_eq!(state(me_id), (false, 1, true));
+        assert!(
+            pending_flag_changes(&store).unwrap().0.is_empty(),
+            "read, not changed here"
+        );
+
+        // Read and taken out of the archive here; a read that does not know it yet.
+        store
+            .with_conn(|c| {
+                let dao = ChatDao::new(c);
+                dao.mark_thread_read(ada_id, 10)?;
+                dao.set_archived(ada_id, false)?;
+                dao.add_pending_flag(ada_id, Flag::Archived, false)?;
+                dao.mark_thread_read(me_id, 10)?;
+                Ok(())
+            })
+            .unwrap();
+        apply_storage_records(&store, &[contact_record(ada, true, true), account], 7).unwrap();
+        assert_eq!(state(ada_id), (false, 0, false));
+        assert_eq!(state(me_id), (false, 0, false));
+
+        let (pending, changes) = pending_flag_changes(&store).unwrap();
+        assert_eq!(
+            pending,
+            [
+                (ada_id, Flag::Archived, false),
+                (ada_id, Flag::MarkedUnread, false),
+                (me_id, Flag::MarkedUnread, false)
+            ]
+        );
+        let contact = FlagTarget::Conversation(PinTarget::Contact {
+            aci: ada,
+            e164: None,
+        });
+        assert_eq!(
+            changes,
+            [
+                FlagChange {
+                    target: contact.clone(),
+                    archived: Some(false),
+                    marked_unread: None
+                },
+                FlagChange {
+                    target: contact,
+                    archived: None,
+                    marked_unread: Some(false)
+                },
+                FlagChange {
+                    target: FlagTarget::NoteToSelf,
+                    archived: None,
+                    marked_unread: Some(false)
+                },
+            ]
+        );
+
+        // Once written, the account's word counts again.
+        store
+            .with_conn(|c| {
+                let dao = ChatDao::new(c);
+                for (id, flag, value) in pending {
+                    dao.remove_pending_flag(id, flag, value)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        apply_storage_records(&store, &[contact_record(ada, true, false)], 8).unwrap();
+        assert_eq!(state(ada_id), (true, 0, false));
+    }
+
+    #[test]
+    fn an_own_write_is_not_read_back_unless_others_wrote_before_it() {
+        let (_db, store) = TempDb::open("own-write");
+        apply_storage_records(&store, &[], 5).unwrap();
+        assert!(note_own_write(&store, 5, 6).unwrap());
+        assert!(note_own_write(&store, 6, 7).unwrap());
+        assert!(!note_own_write(&store, 8, 9).unwrap());
+        let version = store
+            .with_conn(|c| AccountDao::new(c).get_i64(keys::STORAGE_VERSION))
+            .unwrap();
+        assert_eq!(version, Some(7));
+    }
+
+    #[test]
+    fn an_announced_storage_change_is_read_without_waiting() {
+        let (_db, store) = TempDb::open("due");
+        let directory = Directory::new(store, Arc::new(SignalTransport::production().unwrap()));
+        let now = now_millis();
+
+        assert!(directory.take_storage_due(now), "never checked");
+        directory
+            .last_storage_check_ms
+            .store(now, Ordering::Relaxed);
+        assert!(!directory.take_storage_due(now + 1));
+
+        directory.note_storage_changed();
+        assert!(directory.take_storage_due(now + 1));
+        assert!(!directory.take_storage_due(now + 1), "read once");
+
+        assert!(directory.take_storage_due(now + STORAGE_CHECK_EVERY_MS));
     }
 }

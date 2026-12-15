@@ -1,7 +1,7 @@
 //! Read-only Storage Service, Profile decryption/fetch, and Groups v2 ZK auth & decryption.
 //!
 //! Mirrors Kotlin `Names.kt` (`StorageServiceApi`, `ProfileCipher`, `GroupsV2Api`).
-//! Storage Service is strictly **read-only** by design.
+//! Reads the Storage Service; the one thing Still writes to it is in [`crate::storage_pins`].
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

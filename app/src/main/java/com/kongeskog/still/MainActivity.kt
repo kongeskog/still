@@ -92,6 +92,8 @@ import com.kongeskog.still.ui.AttachmentItem
 import com.kongeskog.still.ui.AttachmentMedia
 import com.kongeskog.still.ui.AttachmentType
 import com.kongeskog.still.ui.PhotoScreen
+import com.kongeskog.still.ui.ChatActionsScreen
+import com.kongeskog.still.ui.ChatActionsUi
 import com.kongeskog.still.ui.RecordingUi
 import java.io.File
 import java.text.SimpleDateFormat
@@ -112,6 +114,7 @@ private sealed interface Nav {
     data class Chat(val thread: Long) : Nav
     data class Message(val thread: Long, val message: Long) : Nav
     data class Details(val thread: Long) : Nav
+    data class ChatActions(val thread: Long) : Nav
     data class Timer(val thread: Long) : Nav
     data class Rename(val thread: Long) : Nav
     data class Member(val thread: Long, val member: Long, val name: String) : Nav
@@ -468,6 +471,7 @@ class MainActivity : ComponentActivity() {
                 ConversationListScreen(
                     archivedItems,
                     status = null, onOpen = { push(Nav.Chat(it)) }, onNew = {}, onSettings = {}, onBack = pop,
+                    onLongPress = { push(Nav.ChatActions(it)) },
                 )
             }
             Nav.NewGroup -> {
@@ -519,6 +523,7 @@ class MainActivity : ComponentActivity() {
                     onNew = { push(Nav.Contacts) },
                     onSettings = { push(Nav.Settings(SettingsPage.Main)) },
                     onSearch = { push(Nav.Search) },
+                    onLongPress = { push(Nav.ChatActions(it)) },
                     onStatusClick = if (shownConnection == "Signed out by Signal. Link again.") ({ push(Nav.Relink) }) else null,
                 )
             }
@@ -535,6 +540,22 @@ class MainActivity : ComponentActivity() {
                 onMessage = { push(Nav.Message(top.thread, it)) },
                 onPhoto = { push(Nav.Photo(it)) },
             )
+            is Nav.ChatActions -> {
+                val thread by remember(top.thread) { client.thread(top.thread) }.collectAsState(lastThread[top.thread])
+                val current = thread ?: return
+                val scope = rememberCoroutineScope()
+                ChatActionsScreen(
+                    ChatActionsUi(current.title, unread = current.unread > 0, pinned = current.pinned, archived = current.archived),
+                    onBack = pop,
+                    onRead = { isUnread ->
+                        if (isUnread) scope.launch { runCatching { client.markRead(top.thread) } } else client.markUnread(top.thread)
+                        pop()
+                    },
+                    onPin = { client.setPinned(top.thread, it); pop() },
+                    onArchive = { client.setArchived(top.thread, it); pop() },
+                    onDelete = { client.clearConversation(top.thread); pop() },
+                )
+            }
             is Nav.Photo -> PhotoScreen(top.path, onBack = pop)
             is Nav.Message -> MessagePage(
                 client, top, settings, onBack = pop,

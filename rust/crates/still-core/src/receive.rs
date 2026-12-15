@@ -436,6 +436,9 @@ impl ReceiveLoop {
         {
             self.events.on_contacts_sync(blob.encode_to_vec());
         }
+        if announces_storage_change(content) {
+            self.events.on_storage_changed();
+        }
 
         if let Some(content::Content::TypingMessage(tm)) = content.content.as_ref() {
             let started = tm.action() == typing_message::Action::Started;
@@ -588,6 +591,20 @@ async fn run_keepalive_monitor(
     }
 }
 
+/// Whether this is the note official clients send their other devices after writing to the
+/// Storage Service.
+fn announces_storage_change(content: &Content) -> bool {
+    matches!(
+        content.content.as_ref(),
+        Some(content::Content::SyncMessage(s))
+            if matches!(
+                s.content.as_ref(),
+                Some(sync_message::Content::FetchLatest(f))
+                    if f.r#type() == sync_message::fetch_latest::Type::StorageManifest
+            )
+    )
+}
+
 fn content_kind(content: &Content) -> &'static str {
     match content.content.as_ref() {
         Some(content::Content::DataMessage(_)) => "data message",
@@ -617,5 +634,30 @@ fn error_kind(e: &crate::CoreError) -> &'static str {
         crate::CoreError::Signal(SignalError::InvalidEnvelope(_)) => "invalid_envelope",
         crate::CoreError::Signal(SignalError::Crypto(_)) => "crypto",
         crate::CoreError::Signal(_) => "signal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use still_signal::proto::signalservice::SyncMessage;
+
+    #[test]
+    fn only_the_storage_note_announces_a_storage_change() {
+        let fetch = |kind: sync_message::fetch_latest::Type| Content {
+            content: Some(content::Content::SyncMessage(SyncMessage {
+                content: Some(sync_message::Content::FetchLatest(
+                    sync_message::FetchLatest {
+                        r#type: Some(kind as i32),
+                    },
+                )),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        use sync_message::fetch_latest::Type;
+        assert!(announces_storage_change(&fetch(Type::StorageManifest)));
+        assert!(!announces_storage_change(&fetch(Type::LocalProfile)));
+        assert!(!announces_storage_change(&Content::default()));
     }
 }

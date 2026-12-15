@@ -125,4 +125,10 @@
     <string name="bluetooth">Bluetooth</string>
     <string name="headset">Headset</string>
     <string name="return_to_call">Return to call</string>
+    <string name="mark_read">Mark as read</string>
+    <string name="mark_unread">Mark as unread</string>
+    <string name="pin_chat">Pin</string>
+    <string name="unpin_chat">Unpin</string>
+    <string name="unarchive">Unarchive</string>
+    <string name="delete">Delete</string>
 </resources>

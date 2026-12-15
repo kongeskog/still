@@ -319,6 +319,7 @@ where
         let dao = ChatDao::new(conn);
         let recipients = dao.all_recipients()?;
         let threads = dao.all_threads()?;
+        let pins = dao.pinned_thread_ids()?;
         let messages = dao.all_messages_chronological()?;
 
         let mut group_members: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -352,6 +353,7 @@ where
             typing_indicators,
             recipients,
             threads,
+            pins,
             messages,
             group_members,
             identity_keys,
@@ -368,6 +370,7 @@ where
         typing_indicators,
         recipients,
         threads,
+        pins,
         messages,
         group_members,
         identity_keys,
@@ -663,7 +666,12 @@ where
 
     // 4. Chats (one per unique recipient backup ID).
     let mut next_chat_id: u64 = 1;
-    let mut next_pinned_order: u32 = 1;
+    // Pins keep the order they are shown in, the first one on top.
+    let pinned_order_of: HashMap<i64, u32> = pins
+        .iter()
+        .zip(1u32..)
+        .map(|(&thread_id, order)| (thread_id, order))
+        .collect();
     let mut seen_chat_recipients: HashSet<u64> = HashSet::new();
     let mut exported_chats: HashMap<i64, ExportedChatInfo> = HashMap::new();
     let mut chats_emitted = 0usize;
@@ -703,13 +711,7 @@ where
         let chat_id = next_chat_id;
         next_chat_id += 1;
 
-        let pinned_order = if t.pinned {
-            let order = next_pinned_order;
-            next_pinned_order += 1;
-            Some(order)
-        } else {
-            None
-        };
+        let pinned_order = pinned_order_of.get(&t.id).copied();
 
         let (expiration_timer_ms, expire_timer_version) =
             if kind != ChatKind::Group && t.expire_timer > 0 {
