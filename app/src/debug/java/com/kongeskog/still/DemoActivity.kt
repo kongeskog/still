@@ -91,8 +91,8 @@ class DemoActivity : ComponentActivity() {
                 when (screen) {
                     "list" -> ConversationListScreen(
                         listOf(
-                            ThreadItem(1, "Ada Lovelace", "Are we still on for the walk tomorrow?", "9:12 AM", 2),
-                            ThreadItem(2, "Book club", "Grace: I'll bring coffee", "8:40 AM", 0),
+                            ThreadItem(1, "Ada Lovelace", "Are we still on for the walk tomorrow?", "9:12 AM", 2, pinned = true),
+                            ThreadItem(2, "Book club", "Grace: I'll bring coffee", "8:40 AM", 0, pinned = true),
                             ThreadItem(3, "Note to Self", "Milk, eggs, stamps", "Thursday", 0),
                             ThreadItem(4, "Family", "", "", 0),
                         ),
