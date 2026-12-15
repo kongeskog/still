@@ -434,8 +434,8 @@ impl<'a> ChatDao<'a> {
                     r.aci, r.e164, COALESCE(r.name, r.profileName) AS name
              FROM thread t
              LEFT JOIN recipient r ON r.id = t.recipientId
-             WHERE t.archived = ?1 AND (t.lastMessageAt > 0 OR t.groupId IS NOT NULL OR t.pinned = 1)
-             ORDER BY t.pinned DESC, t.lastMessageAt DESC, t.title COLLATE NOCASE",
+             WHERE t.archived = ?1 AND (t.lastMessageAt > 0 OR t.groupId IS NOT NULL OR t.pinned != 0)
+             ORDER BY t.pinned = 0, t.pinned, t.lastMessageAt DESC, t.title COLLATE NOCASE",
         )?;
         let rows = stmt
             .query_map([archived as i32], row_to_thread_list)?
@@ -451,12 +451,40 @@ impl<'a> ChatDao<'a> {
         Ok(())
     }
 
+    /// Pins a conversation after the ones pinned already, as Signal does, or unpins it.
+    /// `pinned` holds the position among the pins, counted from 1; 0 means not pinned.
     pub fn set_pinned(&self, id: i64, pinned: bool) -> Result<()> {
+        if pinned {
+            self.conn.execute(
+                "UPDATE thread SET pinned = (SELECT COALESCE(MAX(pinned), 0) + 1 FROM thread)
+                 WHERE id = ?1 AND pinned = 0",
+                [id],
+            )?;
+        } else {
+            self.conn
+                .execute("UPDATE thread SET pinned = 0 WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    /// Pins a conversation at `position` among the pins, counted from 1.
+    pub fn set_pin_position(&self, id: i64, position: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE thread SET pinned = ?1 WHERE id = ?2",
-            params![pinned as i32, id],
+            params![position.max(1), id],
         )?;
         Ok(())
+    }
+
+    /// The pinned conversations, in the order they are shown.
+    pub fn pinned_thread_ids(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM thread WHERE pinned != 0 ORDER BY pinned, lastMessageAt DESC, id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn set_blocked(&self, id: i64, blocked: bool) -> Result<()> {
@@ -1106,10 +1134,14 @@ impl<'a> ChatDao<'a> {
         Ok(())
     }
 
+    /// Pins changed here and not yet in the account: unpins first, then pins in the order
+    /// they are shown, so the account gets them in that order too.
     pub fn pending_pins(&self) -> Result<Vec<(i64, bool)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT threadId, pinned FROM pending_pin ORDER BY threadId")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT p.threadId, p.pinned FROM pending_pin p
+             LEFT JOIN thread t ON t.id = p.threadId
+             ORDER BY COALESCE(t.pinned, 0), t.lastMessageAt DESC, p.threadId",
+        )?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get::<_, i32>(1)? != 0)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1125,14 +1157,13 @@ impl<'a> ChatDao<'a> {
         Ok(())
     }
 
-    /// Puts pins changed here back over the ones just read from the account.
-    pub fn reapply_pending_pins(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE thread
-             SET pinned = (SELECT p.pinned FROM pending_pin p WHERE p.threadId = thread.id)
-             WHERE id IN (SELECT threadId FROM pending_pin)",
-            [],
-        )?;
+    /// Puts pins changed here back over the ones just read from the account. `pending` is
+    /// what [`Self::pending_pins`] gave before the read, so new pins keep their order and go
+    /// after the account's.
+    pub fn reapply_pending_pins(&self, pending: &[(i64, bool)]) -> Result<()> {
+        for &(thread_id, pinned) in pending {
+            self.set_pinned(thread_id, pinned)?;
+        }
         Ok(())
     }
 

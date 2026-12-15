@@ -1193,7 +1193,10 @@ pub fn apply_storage_records(
                 dao.set_archived(thread_id, account.note_to_self_archived)?;
                 dao.set_marked_unread(thread_id, account.note_to_self_marked_unread)?;
             }
+            // Pins keep the account's order, as in Signal: the first one is shown on top.
+            let pending = dao.pending_pins()?;
             dao.clear_pins()?;
+            let mut position = 0;
             for pin in &account.pinned_conversations {
                 let tid = match pin.identifier.as_ref() {
                     Some(account_record::pinned_conversation::Identifier::GroupMasterKey(mk)) => {
@@ -1235,10 +1238,11 @@ pub fn apply_storage_records(
                     _ => None,
                 };
                 if let Some(tid) = tid {
-                    dao.set_pinned(tid, true)?;
+                    position += 1;
+                    dao.set_pin_position(tid, position)?;
                 }
             }
-            dao.reapply_pending_pins()?;
+            dao.reapply_pending_pins(&pending)?;
         }
         dao.reapply_pending_flags()?;
 
@@ -1382,22 +1386,73 @@ mod tests {
     }
 
     fn account_with_pin(aci: Aci) -> StorageRecord {
-        let contact = account_record::pinned_conversation::Contact {
-            service_id: aci.service_id_string(),
-            ..Default::default()
+        account_with_pins(&[aci])
+    }
+
+    fn account_with_pins(acis: &[Aci]) -> StorageRecord {
+        let pin = |aci: &Aci| account_record::PinnedConversation {
+            identifier: Some(account_record::pinned_conversation::Identifier::Contact(
+                account_record::pinned_conversation::Contact {
+                    service_id: aci.service_id_string(),
+                    ..Default::default()
+                },
+            )),
         };
         StorageRecord {
             record: Some(storage_record::Record::Account(
                 still_signal::proto::signalservice::AccountRecord {
-                    pinned_conversations: vec![account_record::PinnedConversation {
-                        identifier: Some(account_record::pinned_conversation::Identifier::Contact(
-                            contact,
-                        )),
-                    }],
+                    pinned_conversations: acis.iter().map(pin).collect(),
                     ..Default::default()
                 },
             )),
         }
+    }
+
+    #[test]
+    fn pins_keep_the_account_order_and_new_ones_go_last() {
+        let (_db, store) = TempDb::open("pin-order");
+        let [ada, grace, alan] = [1, 2, 3].map(|b| Aci::from_uuid_bytes([b; 16]));
+        let thread_of = |aci: Aci| {
+            store
+                .with_conn(|c| ChatDao::new(c).thread_id_by_aci(&aci.service_id_string()))
+                .unwrap()
+                .unwrap()
+        };
+        let shown = || -> Vec<i64> {
+            let threads = store.with_conn(|c| ChatDao::new(c).threads(false)).unwrap();
+            threads.iter().filter(|t| t.pinned).map(|t| t.id).collect()
+        };
+
+        apply_storage_records(&store, &[account_with_pins(&[grace, ada])], 5).unwrap();
+        let (ada_id, grace_id) = (thread_of(ada), thread_of(grace));
+        // A newer message does not move a pin up.
+        store
+            .with_conn(|c| ChatDao::new(c).touch_thread(ada_id, 2_000, Some("hi"), 0))
+            .unwrap();
+        assert_eq!(shown(), [grace_id, ada_id]);
+
+        // Another device reorders the pins.
+        apply_storage_records(&store, &[account_with_pins(&[ada, grace])], 6).unwrap();
+        assert_eq!(shown(), [ada_id, grace_id]);
+
+        // Pinned here: goes last, and stays there when a read does not know it yet.
+        apply_storage_records(&store, &[account_with_pins(&[ada, grace, alan])], 7).unwrap();
+        let alan_id = thread_of(alan);
+        apply_storage_records(&store, &[account_with_pins(&[ada])], 8).unwrap();
+        store
+            .with_conn(|c| {
+                let dao = ChatDao::new(c);
+                dao.set_pinned(alan_id, true)?;
+                dao.add_pending_pin(alan_id, true)?;
+                dao.set_pinned(grace_id, true)?;
+                dao.add_pending_pin(grace_id, true)
+            })
+            .unwrap();
+        assert_eq!(shown(), [ada_id, alan_id, grace_id]);
+        apply_storage_records(&store, &[account_with_pins(&[ada])], 9).unwrap();
+        assert_eq!(shown(), [ada_id, alan_id, grace_id]);
+        let (pending, _) = pending_pin_changes(&store).unwrap();
+        assert_eq!(pending, [(alan_id, true), (grace_id, true)]);
     }
 
     #[test]
@@ -1430,12 +1485,12 @@ mod tests {
         assert_eq!(pinned(), [ada_id]);
 
         let (pending, changes) = pending_pin_changes(&store).unwrap();
-        assert_eq!(pending, [(ada_id, true), (grace_id, false)]);
+        assert_eq!(pending, [(grace_id, false), (ada_id, true)]);
         let contact = |aci| PinTarget::Contact { aci, e164: None };
         let change = |target, pinned| PinChange { target, pinned };
         assert_eq!(
             changes,
-            [change(contact(ada), true), change(contact(grace), false)]
+            [change(contact(grace), false), change(contact(ada), true)]
         );
 
         // A pin changed again while it was being written stays pending.
