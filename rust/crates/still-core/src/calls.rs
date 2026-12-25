@@ -4,14 +4,36 @@
 //! AudioManager, and Ringtone), while all Signal wire crypto, identity key lookup, TURN server
 //! fetching, and signaling delivery run in Rust via this bridge.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use libsignal_net::chat::ChatConnection;
 use still_signal::calling::{TurnServerInfo, fetch_calling_relays};
+use still_signal::cipher::parse_aci;
+use still_signal::directory::encrypt_group_member_aci;
 use still_signal::proto::signalservice::{CallMessage, call_message};
 use still_store::account::AccountDao;
+use still_store::chats::ChatDao;
 use still_store::{AccountKind, StillStore};
 
 use crate::Result;
 use crate::sender::SendQueue;
+
+/// Metadata for a Groups v2 thread participating in a group voice call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCallPeerInfo {
+    pub thread_id: i64,
+    pub group_id: Vec<u8>,
+    pub name: String,
+    pub member_count: u32,
+    pub blocked: bool,
+}
+
+/// Encrypted group member entry (`UUID` + `UuidCiphertext`) passed to RingRTC `GroupCall.GroupMemberInfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCallMemberCipher {
+    pub aci: String,
+    pub ciphertext: Vec<u8>,
+}
 
 /// Raw 32-byte Curve25519 identity public keys RingRTC mixes into 1:1 call encryption.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +80,10 @@ pub enum OutgoingCallMessage {
     Busy {
         call_id: u64,
         destination_device_id: Option<u32>,
+    },
+    Opaque {
+        data: Vec<u8>,
+        urgent: bool,
     },
 }
 
@@ -144,6 +170,17 @@ impl OutgoingCallMessage {
                 destination_device_id,
                 ..Default::default()
             },
+            Self::Opaque { data, urgent } => CallMessage {
+                opaque: Some(call_message::Opaque {
+                    data: Some(data),
+                    urgency: Some(if urgent {
+                        call_message::opaque::Urgency::HandleImmediately as i32
+                    } else {
+                        call_message::opaque::Urgency::Droppable as i32
+                    }),
+                }),
+                ..Default::default()
+            },
         }
     }
 }
@@ -182,4 +219,128 @@ pub async fn send_call_signaling(
     sender
         .send_call_message(auth_ws, unauth_ws, remote_aci, message.into_proto())
         .await
+}
+
+/// Looks up Groups v2 call metadata for `thread_id`.
+pub fn group_call_peer_for_thread(
+    store: &StillStore,
+    thread_id: i64,
+) -> Result<Option<GroupCallPeerInfo>> {
+    store
+        .with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            let Some(thread) = dao.thread(thread_id)? else {
+                return Ok(None);
+            };
+            let Some(gid_b64) = thread.group_id.as_deref() else {
+                return Ok(None);
+            };
+            let Ok(group_id) = BASE64.decode(gid_b64) else {
+                return Ok(None);
+            };
+            let member_count = dao.member_acis(thread_id)?.len() as u32;
+            let name = thread
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Group".to_owned());
+            Ok(Some(GroupCallPeerInfo {
+                thread_id,
+                group_id,
+                name,
+                member_count,
+                blocked: thread.blocked,
+            }))
+        })
+        .map_err(Into::into)
+}
+
+/// Looks up Groups v2 call metadata for raw `group_id` bytes (used for incoming group ring updates).
+pub fn group_call_peer_for_group_id(
+    store: &StillStore,
+    group_id: &[u8],
+) -> Result<Option<GroupCallPeerInfo>> {
+    let gid_b64 = BASE64.encode(group_id);
+    store
+        .with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            let Some(thread) = dao.thread_by_group(&gid_b64)? else {
+                return Ok(None);
+            };
+            let member_count = dao.member_acis(thread.id)?.len() as u32;
+            let name = thread
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Group".to_owned());
+            Ok(Some(GroupCallPeerInfo {
+                thread_id: thread.id,
+                group_id: group_id.to_vec(),
+                name,
+                member_count,
+                blocked: thread.blocked,
+            }))
+        })
+        .map_err(Into::into)
+}
+
+/// Encrypts every member's `Aci` in `thread_id` (including self) into `UuidCiphertext` entries
+/// for RingRTC `GroupCall.setGroupMembers` / `CallManager.peekGroupCall`.
+pub fn group_call_member_ciphers(
+    store: &StillStore,
+    thread_id: i64,
+) -> Result<Vec<GroupCallMemberCipher>> {
+    store
+        .with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            let Some(thread) = dao.thread(thread_id)? else {
+                return Ok(Vec::new());
+            };
+            let Some(mk) = thread
+                .group_master_key
+                .as_deref()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            else {
+                return Ok(Vec::new());
+            };
+            let mut acis = dao.member_acis(thread_id)?;
+            if let Some(self_aci) = AccountDao::new(conn).aci()?
+                && !acis.iter().any(|a| a.eq_ignore_ascii_case(&self_aci))
+            {
+                acis.push(self_aci);
+            }
+            let mut out = Vec::with_capacity(acis.len());
+            for aci_str in acis {
+                if let Some(aci) = parse_aci(Some(&aci_str), None) {
+                    out.push(GroupCallMemberCipher {
+                        aci: aci.service_id_string(),
+                        ciphertext: encrypt_group_member_aci(mk, aci),
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .map_err(Into::into)
+}
+
+/// Resolves human-readable display names for a list of ACI strings from the local `recipient` table.
+pub fn resolve_display_names(store: &StillStore, acis: &[String]) -> Result<Vec<(String, String)>> {
+    store
+        .with_conn(|conn| {
+            let dao = ChatDao::new(conn);
+            let self_aci = AccountDao::new(conn).aci()?;
+            let mut out = Vec::with_capacity(acis.len());
+            for aci in acis {
+                let name = if self_aci
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(aci))
+                {
+                    "You".to_owned()
+                } else {
+                    dao.name_of(aci)?
+                        .unwrap_or_else(|| "Signal user".to_owned())
+                };
+                out.push((aci.clone(), name));
+            }
+            Ok(out)
+        })
+        .map_err(Into::into)
 }

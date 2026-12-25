@@ -48,4 +48,9 @@
     <string name="app_only_main_device_can_link">Only the main device can link another device.</string>
     <string name="app_linking_failed">Linking failed.</string>
     <string name="app_linking_failed_reason">Linking failed (%1$s).</string>
+    <string name="app_waiting_approval">Waiting to be let in…</string>
+    <string name="app_incoming_group_call">Incoming group call…</string>
+    <string name="app_group_call_subtitle">Group voice call</string>
+    <string name="app_call_link_subtitle">Signal call link</string>
+    <string name="app_call_name">Call name</string>
 </resources>

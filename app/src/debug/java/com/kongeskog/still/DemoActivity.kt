@@ -19,7 +19,15 @@ import com.kongeskog.still.ui.ActiveCallBar
 import com.kongeskog.still.ui.CallAudioKindUi
 import com.kongeskog.still.ui.CallAudioOption
 import com.kongeskog.still.ui.CallAudioScreen
+import com.kongeskog.still.ui.CallLinkDetailsScreen
+import com.kongeskog.still.ui.CallLinkItem
+import com.kongeskog.still.ui.CallLinkLobbyScreen
+import com.kongeskog.still.ui.CallLinkLobbyUi
+import com.kongeskog.still.ui.CallLinksScreen
+import com.kongeskog.still.ui.OpenCallLinkScreen
+import com.kongeskog.still.ui.CallParticipantUi
 import com.kongeskog.still.ui.CheckLine
+import com.kongeskog.still.ui.PendingApprovalUi
 import com.kongeskog.still.ui.SpikeScreen
 import com.mudita.mmd.ThemeMMD
 import kotlinx.coroutines.Dispatchers
@@ -120,8 +128,101 @@ class DemoActivity : ComponentActivity() {
                     "message" -> MessageScreen(MessageActionsUi("Yes. Ten at the gate?", "21 Nov, 9:14 AM", "Read", own = true, canEdit = true), {}, {}, {}, {}, {}, {}, {})
                     "details" -> DetailsScreen(DetailsUi(title = "Book club", label = "Group · 4 members", isGroup = true, timer = "1 wk", canEdit = true, muted = false, pinned = true, canLeave = true, members = people), {}, {}, {}, {}, {}, {})
                     "timer" -> TimerScreen(604800, { if (it == 0) "Off" else "$it s" }, {}, {})
-                    "contacts" -> ContactsScreen(people, {}, onNewGroup = {}) {}
+                    "contacts" -> ContactsScreen(people, {}, onNewGroup = {}, onCallLinks = {}) {}
                     "newgroup" -> NewGroupScreen(people, false, {}) { _, _ -> }
+                    "chat-group-call" -> ConversationScreen(
+                        "Book club", "Signal · 1 wk",
+                        bubbles + BubbleItem(
+                            9, false, "Grace Hopper",
+                            "Join our Sunday call: https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt",
+                            "9:45 AM",
+                            callLinkUrl = "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt",
+                        ),
+                        showSenders = true, largeText = false, enterSends = false,
+                        replyingTo = null, onCancelReply = {},
+                        onBack = {}, onDetails = {}, onMessage = {}, onRetry = {}, onTyping = {},
+                        onCall = {}, activeGroupCallCount = 3, onJoinGroupCall = {}, onOpenCallLink = {},
+                        onSend = { _ -> },
+                    )
+                    "call-group" -> CallScreen(
+                        CallUi(
+                            name = "Book club",
+                            status = "4:12",
+                            incoming = false,
+                            muted = false,
+                            audioKind = CallAudioKindUi.Speaker,
+                            subtitle = "Group voice call",
+                            isMultiParty = true,
+                            participants = listOf(
+                                CallParticipantUi("1", 1L, "Ada Lovelace", muted = false),
+                                CallParticipantUi("2", 2L, "Grace Hopper", muted = true),
+                                CallParticipantUi("3", 3L, "Katherine Johnson", muted = false),
+                            ),
+                        ),
+                        onAnswer = {}, onEnd = {}, onMute = {}, onAudio = {}, onMinimize = {},
+                    )
+                    "call-link-host" -> CallScreen(
+                        CallUi(
+                            name = "Sunday Standup",
+                            status = "1:08",
+                            incoming = false,
+                            muted = false,
+                            audioKind = CallAudioKindUi.Earpiece,
+                            subtitle = "Signal call link",
+                            isMultiParty = true,
+                            isHost = true,
+                            participants = listOf(
+                                CallParticipantUi("1", 1L, "Ada Lovelace", muted = false),
+                            ),
+                            pendingApprovals = listOf(
+                                PendingApprovalUi("2", "Grace Hopper"),
+                                PendingApprovalUi("3", "Alan Turing"),
+                            ),
+                        ),
+                        onAnswer = {}, onEnd = {}, onMute = {}, onAudio = {}, onMinimize = {},
+                        onApproveUser = {}, onDenyUser = {}, onRemoveParticipant = {},
+                    )
+                    "call-link-waiting" -> CallScreen(
+                        CallUi(
+                            name = "Sunday Standup",
+                            status = "Waiting for approval…",
+                            incoming = false,
+                            muted = false,
+                            audioKind = CallAudioKindUi.Earpiece,
+                            subtitle = "Signal call link",
+                            isMultiParty = true,
+                            waitingForApproval = true,
+                        ),
+                        onAnswer = {}, onEnd = {}, onMute = {}, onAudio = {}, onMinimize = {},
+                    )
+                    "call-link-lobby" -> CallLinkLobbyScreen(
+                        state = CallLinkLobbyUi.Ready(
+                            name = "Sunday Standup",
+                            requireApproval = true,
+                            activeCount = 2,
+                            url = "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt",
+                        ),
+                        inCall = false,
+                        onBack = {}, onJoin = {}, onRetry = {},
+                    )
+                    "open-call-link" -> OpenCallLinkScreen(
+                        error = null,
+                        onBack = {},
+                        onOpen = {},
+                    )
+                    "call-links" -> CallLinksScreen(
+                        links = listOf(
+                            CallLinkItem("r1", "Sunday Standup", "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt", requireApproval = true, isAdmin = true),
+                            CallLinkItem("r2", "", "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt", requireApproval = false, isAdmin = false),
+                        ),
+                        onBack = {}, onCreate = {}, onOpenLink = {}, onSelect = {},
+                    )
+                    "call-link-details" -> CallLinkDetailsScreen(
+                        link = CallLinkItem("r1", "Sunday Standup", "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt", requireApproval = true, isAdmin = true),
+                        inCall = false, busy = false, copied = false, error = null,
+                        onBack = {}, onJoin = {}, onCopy = {}, onSendToChat = {},
+                        onRename = {}, onRequireApprovalChange = {}, onDelete = {},
+                    )
                     "call" -> CallScreen(
                         CallUi("Ada Lovelace", "2:41", incoming = false, muted = false, audioKind = CallAudioKindUi.Speaker),
                         onAnswer = {}, onEnd = {}, onMute = {}, onAudio = {}, onMinimize = {},

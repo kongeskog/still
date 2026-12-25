@@ -3,6 +3,7 @@ package com.kongeskog.still.bridge
 import android.content.Context
 import android.util.Log
 import com.kongeskog.still.bridge.rust.FfiAttachmentKind
+import com.kongeskog.still.bridge.rust.FfiCallLinkRow
 import com.kongeskog.still.bridge.rust.FfiChatMessage
 import com.kongeskog.still.bridge.rust.FfiEventCallback
 import com.kongeskog.still.bridge.rust.FfiIncomingCall
@@ -13,6 +14,7 @@ import com.kongeskog.still.bridge.rust.FfiSettings
 import com.kongeskog.still.bridge.rust.FfiThreadSummary
 import com.kongeskog.still.bridge.rust.StillCore
 import com.kongeskog.still.bridge.rust.librariesUpdated as rustLibrariesUpdated
+import org.signal.ringrtc.CallLinkRootKey
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -148,6 +150,10 @@ class SignalClient private constructor(private val context: Context) {
     /** The voice call in progress or ringing; [CallPhase.Idle] when there is none. */
     val call: StateFlow<CallState> = _call
 
+    private val _groupCallPeeks = MutableStateFlow<Map<Long, GroupCallPeek>>(emptyMap())
+    /** Active group call participant counts keyed by thread ID. */
+    val groupCallPeeks: StateFlow<Map<Long, GroupCallPeek>> = _groupCallPeeks
+
     private val _history = MutableStateFlow<String?>(null)
     /** What the import of earlier messages is doing, or null when it is not running. */
     val history: StateFlow<String?> = _history
@@ -270,6 +276,10 @@ class SignalClient private constructor(private val context: Context) {
             calls?.received(call)
         }
 
+        override fun onGroupCallUpdate(threadId: Long, eraId: String?) {
+            calls?.peekGroupCall(threadId)
+        }
+
         override fun onLog(level: Int, tag: String, message: String) {
             Log.println(level.coerceIn(Log.VERBOSE, Log.ERROR), tag, message)
         }
@@ -309,7 +319,14 @@ class SignalClient private constructor(private val context: Context) {
             synchronized(this@SignalClient) {
                 if (calls == null || callsIdentity != idKey || forceReloadCalls) {
                     oldCalls = calls
-                    calls = Calls(context, c, info.aci, info.deviceId) { _call.value = it }
+                    calls = Calls(
+                        context = context,
+                        core = c,
+                        selfAci = info.aci,
+                        selfDeviceId = info.deviceId,
+                        onState = { _call.value = it },
+                        onGroupPeek = { peek -> _groupCallPeeks.update { it + (peek.threadId to peek) } },
+                    )
                     callsIdentity = idKey
                 }
             }
@@ -347,6 +364,7 @@ class SignalClient private constructor(private val context: Context) {
         _history.value = null
         _connection.value = "Not connected"
         _call.value = CallState()
+        _groupCallPeeks.value = emptyMap()
         _linkState.value = null
         _account.value = null
         runCatching { oldCalls?.close() }
@@ -437,9 +455,18 @@ class SignalClient private constructor(private val context: Context) {
     /** The date this build's Signal libraries were brought up to date. */
     val librariesUpdated: String by lazy { rustLibrariesUpdated() }
 
-    // --- Voice Calls ---
+    // --- Voice Calls (1:1, Group, and Call Links) ---
 
     fun startCall(threadId: Long) { calls?.start(threadId) }
+    fun startGroupCall(threadId: Long, ringIfEmpty: Boolean = true) {
+        ConnectionService.start(context)
+        calls?.startGroupCall(threadId, ringIfEmpty)
+    }
+    fun joinGroupCall(threadId: Long) {
+        ConnectionService.start(context)
+        calls?.startGroupCall(threadId, ringIfEmpty = false)
+    }
+    fun peekGroupCall(threadId: Long) { calls?.peekGroupCall(threadId) }
     fun acceptCall() {
         ConnectionService.start(context)
         calls?.accept()
@@ -448,6 +475,66 @@ class SignalClient private constructor(private val context: Context) {
     fun setCallMuted(muted: Boolean) { calls?.setMuted(muted) }
     fun setCallSpeaker(on: Boolean) { calls?.setSpeaker(on) }
     fun setCallAudioRoute(deviceId: Int) { calls?.setAudioRoute(deviceId) }
+    fun approveCallLinkUser(aci: String) { calls?.approveCallLinkUser(aci) }
+    fun denyCallLinkUser(aci: String) { calls?.denyCallLinkUser(aci) }
+    fun removeCallLinkClient(demuxId: Long) { calls?.removeCallLinkClient(demuxId) }
+
+    // --- Signal Call Links ---
+
+    /** Active (non-revoked) Signal Call Links stored locally or synced from Storage Service. */
+    fun callLinks(): Flow<List<CallLinkSummary>> =
+        dbVersion.map { core().listCallLinks().mapNotNull { it.toKotlin() } }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Call links query failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
+
+    /** One call link by its Base64 room ID. */
+    fun callLink(roomId: String): Flow<CallLinkSummary?> =
+        dbVersion.map { core().getCallLink(roomId)?.toKotlin() }
+            .distinctUntilChanged()
+            .catch { Log.w("StillClient", "Call link query failed: ${it.javaClass.simpleName}") }
+            .flowOn(Dispatchers.IO)
+
+    fun refreshCallLinksFromStorage() {
+        scope.launch(Dispatchers.IO) { runCatching { core().refreshStorageNow() } }
+    }
+
+    suspend fun readCallLink(url: String): CallLinkReadResult = withContext(Dispatchers.IO) {
+        calls?.readCallLinkBlocking(url) ?: CallLinkReadResult.Failed(-1)
+    }
+
+    suspend fun refreshCallLink(roomId: String): CallLinkReadResult = withContext(Dispatchers.IO) {
+        val stored = runCatching { core().getCallLink(roomId) }.getOrNull() ?: return@withContext CallLinkReadResult.Invalid
+        val rootKey = runCatching { CallLinkRootKey(stored.rootKey) }.getOrNull() ?: return@withContext CallLinkReadResult.Invalid
+        calls?.readCallLinkByRootKeyBlocking(rootKey) ?: CallLinkReadResult.Failed(-1)
+    }
+
+    suspend fun createCallLink(name: String, requireApproval: Boolean): CallLinkCreateResult = withContext(Dispatchers.IO) {
+        calls?.createCallLinkBlocking(name, requireApproval) ?: CallLinkCreateResult.Failed(-1)
+    }
+
+    suspend fun updateCallLinkName(roomId: String, name: String): Boolean = withContext(Dispatchers.IO) {
+        val stored = runCatching { core().getCallLink(roomId) }.getOrNull() ?: return@withContext false
+        val admin = stored.adminPasskey?.takeIf { it.isNotEmpty() } ?: return@withContext false
+        calls?.updateCallLinkNameBlocking(roomId, stored.rootKey, admin, name) ?: false
+    }
+
+    suspend fun updateCallLinkRestrictions(roomId: String, requireApproval: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val stored = runCatching { core().getCallLink(roomId) }.getOrNull() ?: return@withContext false
+        val admin = stored.adminPasskey?.takeIf { it.isNotEmpty() } ?: return@withContext false
+        calls?.updateCallLinkRestrictionsBlocking(roomId, stored.rootKey, admin, requireApproval) ?: false
+    }
+
+    suspend fun deleteCallLink(roomId: String): CallLinkDeleteResult = withContext(Dispatchers.IO) {
+        val stored = runCatching { core().getCallLink(roomId) }.getOrNull() ?: return@withContext CallLinkDeleteResult.Failed(-1)
+        val admin = stored.adminPasskey?.takeIf { it.isNotEmpty() } ?: return@withContext CallLinkDeleteResult.Failed(403)
+        calls?.deleteCallLinkBlocking(roomId, stored.rootKey, admin) ?: CallLinkDeleteResult.Failed(-1)
+    }
+
+    fun joinCallLink(rootKeyBytes: ByteArray, adminPasskey: ByteArray?, name: String) {
+        ConnectionService.start(context)
+        calls?.joinCallLink(rootKeyBytes, adminPasskey, name)
+    }
 
     // --- Reactive Queries ---
 
@@ -719,6 +806,20 @@ class SignalClient private constructor(private val context: Context) {
         },
         isEvent = isEvent,
     )
+
+    private fun FfiCallLinkRow.toKotlin(): CallLinkSummary? {
+        val url = runCatching { CallLinks.formatUrl(rootKey) }.getOrNull() ?: return null
+        return CallLinkSummary(
+            roomId = roomId,
+            url = url,
+            rootKeyBytes = rootKey,
+            adminPasskey = adminPasskey,
+            name = name,
+            requireApproval = requireApproval,
+            revoked = revoked,
+            createdAt = createdAt,
+        )
+    }
 
     private fun FfiThreadSummary.toKotlin() = ThreadSummary(
         id = id, title = title, snippet = snippet, time = time, unread = unread,

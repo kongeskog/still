@@ -131,6 +131,8 @@ pub trait EventSink: Send + Sync {
     }
     fn on_contacts_sync(&self, _attachment_pointer_proto: Vec<u8>) {}
     fn on_messages_filed(&self) {}
+    fn on_group_call_update(&self, _thread_id: i64, _era_id: Option<String>) {}
+    fn on_storage_manifest_changed(&self) {}
 }
 
 /// No-op [`EventSink`] for headless tests or callers that only pull state.

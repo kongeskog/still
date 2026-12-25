@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
+use still_signal::calling::call_link_room_id_b64;
 use still_signal::cipher::parse_service_id;
 use still_signal::directory::group_id_b64_from_master_key;
 use still_signal::proto::signalservice::{
@@ -18,6 +19,7 @@ use still_signal::proto::signalservice::{
     receipt_message, sync_message,
 };
 use still_store::StillStore;
+use still_store::call_links::CallLinkDao;
 use still_store::chats::{
     AttachmentRow, ChatDao, MESSAGE_KIND_EVENT, MESSAGE_KIND_NORMAL, MESSAGE_STATUS_DELIVERED,
     MESSAGE_STATUS_READ, MESSAGE_STATUS_SENDING, MESSAGE_STATUS_SENT, MessageRow, RecipientRow,
@@ -73,6 +75,7 @@ impl EnvelopeProcessor {
     ) -> Result<Option<NewMessage>> {
         let now = now_millis();
         let mut read_elsewhere_threads = Vec::new();
+        let mut group_call_updates: Vec<(i64, Option<String>)> = Vec::new();
 
         let created = self.store.transaction(|conn| {
             let dao = ChatDao::new(conn);
@@ -80,7 +83,14 @@ impl EnvelopeProcessor {
 
             match content.content.as_ref() {
                 Some(content::Content::DataMessage(dm)) if sender_aci != self.self_aci => {
-                    created = self.incoming(&dao, dm, sender_aci, sender_e164, now)?;
+                    created = self.incoming(
+                        &dao,
+                        dm,
+                        sender_aci,
+                        sender_e164,
+                        now,
+                        &mut group_call_updates,
+                    )?;
                 }
                 Some(content::Content::EditMessage(em)) if sender_aci != self.self_aci => {
                     let rid = self.upsert_recipient(&dao, sender_aci, sender_e164)?;
@@ -102,12 +112,26 @@ impl EnvelopeProcessor {
                 }
                 Some(content::Content::SyncMessage(sync)) => {
                     if let Some(sync_message::Content::Sent(sent)) = sync.content.as_ref() {
-                        if let Some(tid) = self.apply_sync_sent(&dao, sent, now)? {
+                        if let Some(tid) =
+                            self.apply_sync_sent(&dao, sent, now, &mut group_call_updates)?
+                        {
                             read_elsewhere_threads.push(tid);
                         }
                         if let Some(edit) = sent.edit_message.as_ref() {
                             self.apply_edit(&dao, edit, None, now)?;
                         }
+                    } else if let Some(sync_message::Content::CallLinkUpdate(clu)) =
+                        sync.content.as_ref()
+                        && let Some(root_key) = clu.root_key.as_deref()
+                        && let Ok(room_id) = call_link_room_id_b64(root_key)
+                    {
+                        CallLinkDao::new(conn).upsert_from_sync(
+                            &room_id,
+                            root_key,
+                            clu.admin_passkey.as_deref(),
+                            false,
+                            now,
+                        )?;
                     }
                     for r in &sync.read {
                         if let Some(tid) = self.apply_read_elsewhere(&dao, r, now)? {
@@ -126,6 +150,9 @@ impl EnvelopeProcessor {
 
         for tid in read_elsewhere_threads {
             self.events.on_read_elsewhere(tid);
+        }
+        for (tid, era_id) in group_call_updates {
+            self.events.on_group_call_update(tid, era_id);
         }
         Ok(created)
     }
@@ -293,6 +320,7 @@ impl EnvelopeProcessor {
         sender_aci: &str,
         sender_e164: Option<&str>,
         now: i64,
+        group_call_updates: &mut Vec<(i64, Option<String>)>,
     ) -> still_store::Result<Option<NewMessage>> {
         let sender = self.upsert_recipient(dao, sender_aci, sender_e164)?;
         if let Some(pk) = message.profile_key.as_deref() {
@@ -307,6 +335,9 @@ impl EnvelopeProcessor {
         };
         if dao.thread(thread)?.is_some_and(|t| t.blocked) {
             return Ok(None);
+        }
+        if let Some(gcu) = message.group_call_update.as_ref() {
+            group_call_updates.push((thread, gcu.era_id.clone().filter(|e| !e.is_empty())));
         }
         let body = self.render_text(dao, message)?;
         let displayable = is_displayable(message, body.as_deref());
@@ -347,6 +378,7 @@ impl EnvelopeProcessor {
         dao: &ChatDao<'_>,
         sent: &sync_message::Sent,
         now: i64,
+        group_call_updates: &mut Vec<(i64, Option<String>)>,
     ) -> still_store::Result<Option<i64>> {
         let Some(message) = sent.message.as_ref() else {
             return Ok(None);
@@ -369,6 +401,10 @@ impl EnvelopeProcessor {
         } else {
             return Ok(None);
         };
+
+        if let Some(gcu) = message.group_call_update.as_ref() {
+            group_call_updates.push((thread, gcu.era_id.clone().filter(|e| !e.is_empty())));
+        }
 
         let body = self.render_text(dao, message)?;
         let displayable = is_displayable(message, body.as_deref());
@@ -930,7 +966,12 @@ fn event_text(message: &DataMessage) -> Option<String> {
     {
         return Some("Group updated".into());
     }
-    if message.group_call_update.is_some() {
+    if message
+        .group_call_update
+        .as_ref()
+        .and_then(|g| g.era_id.as_deref())
+        .is_some_and(|e| !e.is_empty())
+    {
         return Some("Group call started".into());
     }
     None

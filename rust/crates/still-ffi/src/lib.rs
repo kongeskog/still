@@ -330,6 +330,64 @@ pub struct FfiIncomingCall {
     pub ice_updates: Vec<FfiCallIceUpdate>,
     pub hangup: Option<FfiCallHangup>,
     pub busy_call_id: Option<i64>,
+    pub opaque: Option<Vec<u8>>,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiHttpHeader {
+    pub name: String,
+    pub value: String,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiCallingHttpReply {
+    pub status: i32,
+    pub body: Vec<u8>,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiGroupCallPeerInfo {
+    pub thread_id: i64,
+    pub group_id: Vec<u8>,
+    pub name: String,
+    pub member_count: i32,
+    pub blocked: bool,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiGroupCallMemberCipher {
+    pub aci: String,
+    pub ciphertext: Vec<u8>,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiDisplayNameEntry {
+    pub aci: String,
+    pub name: String,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiCreateCallLinkAuth {
+    pub presentation: Vec<u8>,
+    pub public_params: Vec<u8>,
+}
+
+#[data]
+#[derive(Clone, Debug)]
+pub struct FfiCallLinkRow {
+    pub room_id: String,
+    pub root_key: Vec<u8>,
+    pub admin_passkey: Option<Vec<u8>>,
+    pub name: String,
+    pub require_approval: bool,
+    pub revoked: bool,
+    pub created_at: i64,
 }
 
 // --- Platform & Event Callback Traits ---
@@ -354,6 +412,7 @@ pub trait FfiEventCallback: Send + Sync {
     fn on_link_transfer_status(&self, status: Option<String>);
     fn on_link_state(&self, state: FfiLinkState);
     fn on_incoming_call(&self, call: FfiIncomingCall);
+    fn on_group_call_update(&self, thread_id: i64, era_id: Option<String>);
     fn on_log(&self, level: i32, tag: String, message: String);
 }
 
@@ -465,7 +524,12 @@ impl EngineEventSink for EventAdapter {
                 device_id: h.device_id,
             }),
             busy_call_id: call.busy_call_id,
+            opaque: call.opaque,
         });
+    }
+
+    fn on_group_call_update(&self, thread_id: i64, era_id: Option<String>) {
+        self.0.on_group_call_update(thread_id, era_id);
     }
 }
 
@@ -971,6 +1035,209 @@ impl StillCore {
                 destination_device_id: destination_device_id.map(|d| d as u32),
             },
         )
+    }
+
+    // --- Group Calls & Call Links ---
+
+    pub fn sfu_url(&self) -> String {
+        StillEngine::sfu_url().to_owned()
+    }
+
+    pub fn endorsement_public_key(&self) -> Result<Vec<u8>, StillFfiError> {
+        self.inner.endorsement_public_key().map_err(to_ffi_err)
+    }
+
+    pub fn send_sfu_http_request(
+        &self,
+        url: String,
+        method: String,
+        headers: Vec<FfiHttpHeader>,
+        body: Option<Vec<u8>>,
+    ) -> Result<FfiCallingHttpReply, StillFfiError> {
+        let pairs: Vec<(String, String)> = headers.into_iter().map(|h| (h.name, h.value)).collect();
+        let reply = self
+            .inner
+            .send_sfu_http_request(&url, &method, &pairs, body.as_deref())
+            .map_err(to_ffi_err)?;
+        Ok(FfiCallingHttpReply {
+            status: i32::from(reply.status),
+            body: reply.body,
+        })
+    }
+
+    pub fn group_call_peer_for_thread(
+        &self,
+        thread_id: i64,
+    ) -> Result<Option<FfiGroupCallPeerInfo>, StillFfiError> {
+        let info = self
+            .inner
+            .group_call_peer_for_thread(thread_id)
+            .map_err(to_ffi_err)?;
+        Ok(info.map(|g| FfiGroupCallPeerInfo {
+            thread_id: g.thread_id,
+            group_id: g.group_id,
+            name: g.name,
+            member_count: g.member_count as i32,
+            blocked: g.blocked,
+        }))
+    }
+
+    pub fn group_call_peer_for_group_id(
+        &self,
+        group_id: Vec<u8>,
+    ) -> Result<Option<FfiGroupCallPeerInfo>, StillFfiError> {
+        let info = self
+            .inner
+            .group_call_peer_for_group_id(&group_id)
+            .map_err(to_ffi_err)?;
+        Ok(info.map(|g| FfiGroupCallPeerInfo {
+            thread_id: g.thread_id,
+            group_id: g.group_id,
+            name: g.name,
+            member_count: g.member_count as i32,
+            blocked: g.blocked,
+        }))
+    }
+
+    pub fn group_call_member_ciphers(
+        &self,
+        thread_id: i64,
+    ) -> Result<Vec<FfiGroupCallMemberCipher>, StillFfiError> {
+        let list = self
+            .inner
+            .group_call_member_ciphers(thread_id)
+            .map_err(to_ffi_err)?;
+        Ok(list
+            .into_iter()
+            .map(|m| FfiGroupCallMemberCipher {
+                aci: m.aci,
+                ciphertext: m.ciphertext,
+            })
+            .collect())
+    }
+
+    pub fn group_call_membership_proof(&self, thread_id: i64) -> Result<Vec<u8>, StillFfiError> {
+        self.inner
+            .group_call_membership_proof(thread_id)
+            .map_err(to_ffi_err)
+    }
+
+    pub fn send_call_opaque(&self, remote_aci: String, data: Vec<u8>, urgent: bool) -> bool {
+        self.inner
+            .send_call_signaling(&remote_aci, OutgoingCallMessage::Opaque { data, urgent })
+    }
+
+    pub fn send_call_opaque_to_group(
+        &self,
+        group_id: Vec<u8>,
+        data: Vec<u8>,
+        urgent: bool,
+        override_acis: Vec<String>,
+    ) -> bool {
+        self.inner
+            .send_call_opaque_to_group(&group_id, data, urgent, &override_acis)
+    }
+
+    pub fn send_group_call_update(&self, thread_id: i64, era_id: Option<String>) {
+        self.inner.send_group_call_update(thread_id, era_id);
+    }
+
+    pub fn resolve_display_names(
+        &self,
+        acis: Vec<String>,
+    ) -> Result<Vec<FfiDisplayNameEntry>, StillFfiError> {
+        let list = self
+            .inner
+            .resolve_display_names(&acis)
+            .map_err(to_ffi_err)?;
+        Ok(list
+            .into_iter()
+            .map(|(aci, name)| FfiDisplayNameEntry { aci, name })
+            .collect())
+    }
+
+    pub fn call_link_auth_presentation(&self, root_key: Vec<u8>) -> Result<Vec<u8>, StillFfiError> {
+        self.inner
+            .call_link_auth_presentation(&root_key)
+            .map_err(to_ffi_err)
+    }
+
+    pub fn create_call_link_auth(
+        &self,
+        room_id: Vec<u8>,
+        root_key: Vec<u8>,
+    ) -> Result<FfiCreateCallLinkAuth, StillFfiError> {
+        let (presentation, public_params) = self
+            .inner
+            .create_call_link_auth(&room_id, &root_key)
+            .map_err(to_ffi_err)?;
+        Ok(FfiCreateCallLinkAuth {
+            presentation,
+            public_params,
+        })
+    }
+
+    pub fn list_call_links(&self) -> Result<Vec<FfiCallLinkRow>, StillFfiError> {
+        let rows = self.inner.list_call_links().map_err(to_ffi_err)?;
+        Ok(rows.into_iter().map(map_call_link_row).collect())
+    }
+
+    pub fn get_call_link(&self, room_id: String) -> Result<Option<FfiCallLinkRow>, StillFfiError> {
+        let row = self.inner.get_call_link(&room_id).map_err(to_ffi_err)?;
+        Ok(row.map(map_call_link_row))
+    }
+
+    pub fn save_call_link(
+        &self,
+        row: FfiCallLinkRow,
+        sync_to_storage: bool,
+    ) -> Result<(), StillFfiError> {
+        self.inner
+            .save_call_link(
+                still_core::engine::CallLinkRow {
+                    room_id: row.room_id,
+                    root_key: row.root_key,
+                    admin_passkey: row.admin_passkey,
+                    name: row.name,
+                    require_approval: row.require_approval,
+                    revoked: row.revoked,
+                    created_at: row.created_at,
+                },
+                sync_to_storage,
+            )
+            .map_err(to_ffi_err)
+    }
+
+    pub fn update_call_link_state(
+        &self,
+        room_id: String,
+        name: String,
+        require_approval: bool,
+        revoked: bool,
+    ) -> Result<(), StillFfiError> {
+        self.inner
+            .update_call_link_state(&room_id, &name, require_approval, revoked)
+            .map_err(to_ffi_err)
+    }
+
+    pub fn revoke_call_link(&self, room_id: String) -> Result<(), StillFfiError> {
+        self.inner.revoke_call_link(&room_id).map_err(to_ffi_err)
+    }
+
+    pub fn refresh_storage_now(&self) {
+        self.inner.refresh_storage_now();
+    }
+}
+
+fn map_call_link_row(r: still_core::engine::CallLinkRow) -> FfiCallLinkRow {
+    FfiCallLinkRow {
+        room_id: r.room_id,
+        root_key: r.root_key,
+        admin_passkey: r.admin_passkey,
+        name: r.name,
+        require_approval: r.require_approval,
+        revoked: r.revoked,
+        created_at: r.created_at,
     }
 }
 

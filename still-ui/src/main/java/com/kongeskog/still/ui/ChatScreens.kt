@@ -157,6 +157,10 @@ data class BubbleItem(
     val groupedWithPrev: Boolean = false,
     /** True when the next bubble continues this same-sender burst right below it. */
     val groupedWithNext: Boolean = false,
+    /** Set when the message text contains a Signal Call Link URL; renders a bordered "Join call" button. */
+    val callLinkUrl: String? = null,
+    /** True when the user is currently in the call for [callLinkUrl]; labels the button "Return to call". */
+    val callLinkActive: Boolean = false,
 )
 
 enum class AttachmentType { Photo, Voice, File }
@@ -197,8 +201,13 @@ fun ConversationScreen(
     onRecord: () -> Unit = {},
     onRecordCancel: () -> Unit = {},
     onRecordSend: () -> Unit = {},
-    /** Set where a voice call can be placed: a conversation with one other person. */
+    /** Set where a voice call can be placed (1:1 or group chat). */
     onCall: (() -> Unit)? = null,
+    /** Number of people currently in an active group voice call; shows a static Join banner when > 0. */
+    activeGroupCallCount: Int = 0,
+    onJoinGroupCall: (() -> Unit)? = null,
+    /** Invoked when the user taps the explicit "Join call" button on a Signal Call Link message. */
+    onOpenCallLink: ((String) -> Unit)? = null,
     /** Stable identity for composer draft/typing state (defaults to [title]). */
     conversationKey: Any = title,
     onSend: ((String) -> Unit)?,
@@ -224,6 +233,37 @@ fun ConversationScreen(
         if (onCall != null) BarAction(Icons.Phone, stringResource(R.string.call), onCall)
         BarAction(Icons.More, stringResource(R.string.details), onDetails)
     }) {
+        if (activeGroupCallCount > 0 && onJoinGroupCall != null) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(56.dp)
+                    .clickable(onClick = onJoinGroupCall)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Phone, null, Modifier.size(22.dp))
+                Spacer(Modifier.width(10.dp))
+                TextMMD(
+                    stringResource(R.string.group_call_active, activeGroupCallCount),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier
+                        .border(2.dp, Color.Black, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TextMMD(stringResource(R.string.join), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                }
+            }
+            HorizontalDividerMMD(thickness = 2.dp)
+        }
         if (messages.isEmpty()) {
             Spacer(Modifier.weight(1f).fillMaxWidth().then(tapToDismiss))
         } else {
@@ -252,7 +292,7 @@ fun ConversationScreen(
                         item.groupedWithPrev -> 4.dp
                         else -> 16.dp
                     }
-                    Bubble(item, showSenders, largeText, playing, topGap, onMessage, onRetry, onAttachment, dismissKeyboard)
+                    Bubble(item, showSenders, largeText, playing, topGap, onMessage, onRetry, onAttachment, onOpenCallLink, dismissKeyboard)
                 }
             }
         }
@@ -291,6 +331,7 @@ private fun Bubble(
     item: BubbleItem, showSender: Boolean, largeText: Boolean, playing: Long?,
     topGap: androidx.compose.ui.unit.Dp,
     onMessage: (Long) -> Unit, onRetry: (Long) -> Unit, onAttachment: (Long) -> Unit,
+    onOpenCallLink: ((String) -> Unit)?,
     onDismissKeyboard: () -> Unit,
 ) {
     val style = if (largeText) MaterialTheme.typography.titleLarge.copy(lineHeight = 30.sp, fontWeight = FontWeight.Normal)
@@ -371,6 +412,27 @@ private fun Bubble(
                 }
             }
             if (item.body.isNotEmpty()) TextMMD(item.body, style = style)
+            if (item.callLinkUrl != null && onOpenCallLink != null) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .border(2.dp, Color.Black, RoundedCornerShape(8.dp))
+                        .clickable { onOpenCallLink(item.callLinkUrl) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Phone, null, Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    TextMMD(
+                        stringResource(if (item.callLinkActive) R.string.return_to_call else R.string.join_call),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
         }
         if (item.reactions != null) {
             Spacer(Modifier.height(4.dp))
@@ -573,6 +635,12 @@ enum class CallAudioKindUi { Earpiece, Speaker, Bluetooth, Wired }
 /** One selectable audio output endpoint shown on [CallAudioScreen]. */
 data class CallAudioOption(val id: Int, val kind: CallAudioKindUi, val label: String)
 
+/** One remote participant connected in a group or call-link voice call. */
+data class CallParticipantUi(val aci: String, val demuxId: Long, val name: String, val muted: Boolean)
+
+/** One person waiting for host approval to join a call link. */
+data class PendingApprovalUi(val aci: String, val name: String)
+
 data class CallUi(
     val name: String,
     val status: String,
@@ -582,12 +650,19 @@ data class CallUi(
     val audioLabel: String = "",
     /** True when Bluetooth or wired headphones are connected in addition to phone and speaker. */
     val hasMultipleAudio: Boolean = false,
+    val subtitle: String = "Signal",
+    /** True for group voice calls and call links; renders static participant roster & optional host bar. */
+    val isMultiParty: Boolean = false,
+    val isHost: Boolean = false,
+    val participants: List<CallParticipantUi> = emptyList(),
+    val pendingApprovals: List<PendingApprovalUi> = emptyList(),
+    val waitingForApproval: Boolean = false,
 )
 
 /**
- * A voice call, laid out like the Kompakt's own phone call screens: status and name at the
- * top, round buttons with a label under each, and the red-button equivalent (an outlined
- * circle with a lowered handset) at the bottom. Only the timer changes while a call runs.
+ * A voice call (1:1, group, or call link), laid out like the Kompakt's own phone call screens:
+ * status and name at the top, optional static participant list for multi-party calls, round buttons
+ * with a label under each, and the lowered handset at the bottom. Only the timer changes while a call runs.
  */
 @Composable
 fun CallScreen(
@@ -598,7 +673,229 @@ fun CallScreen(
     onAudio: () -> Unit,
     /** Minimizes the call screen so the user can browse messages while staying on the call. */
     onMinimize: (() -> Unit)? = null,
+    onApproveUser: (String) -> Unit = {},
+    onDenyUser: (String) -> Unit = {},
+    onRemoveParticipant: ((Long) -> Unit)? = null,
 ) {
+    val audioIcon = when {
+        !state.hasMultipleAudio -> Icons.Speaker
+        state.audioKind == CallAudioKindUi.Bluetooth -> Icons.Bluetooth
+        state.audioKind == CallAudioKindUi.Wired -> Icons.Headset
+        state.audioKind == CallAudioKindUi.Speaker -> Icons.Speaker
+        else -> Icons.Phone
+    }
+    val audioLabel = when {
+        !state.hasMultipleAudio -> stringResource(R.string.speaker)
+        state.audioLabel.isNotBlank() -> state.audioLabel
+        state.audioKind == CallAudioKindUi.Bluetooth -> stringResource(R.string.bluetooth)
+        state.audioKind == CallAudioKindUi.Wired -> stringResource(R.string.headset)
+        state.audioKind == CallAudioKindUi.Speaker -> stringResource(R.string.speaker)
+        else -> stringResource(R.string.phone_earpiece)
+    }
+    val audioFilled = if (state.hasMultipleAudio) state.audioKind != CallAudioKindUi.Earpiece else state.audioKind == CallAudioKindUi.Speaker
+    val audioOutlined = state.hasMultipleAudio && state.audioKind == CallAudioKindUi.Earpiece
+
+    if (state.isMultiParty && !state.incoming) {
+        // Compact header + single-row bottom controls so the participant roster and host approval bar
+        // have generous room on Kompakt's 480x800 E-Ink screen.
+        Column(Modifier.fillMaxSize().background(Color.White)) {
+            Row(
+                Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (onMinimize != null) {
+                    BarAction(Icons.Back, stringResource(R.string.back), onMinimize)
+                    Spacer(Modifier.width(4.dp))
+                } else {
+                    Spacer(Modifier.width(12.dp))
+                }
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    val headerMeta = if (!state.waitingForApproval && state.participants.isNotEmpty()) {
+                        "${state.status} · ${stringResource(R.string.in_call_count, state.participants.size + 1)}"
+                    } else {
+                        "${state.status} · ${state.subtitle}"
+                    }
+                    TextMMD(
+                        headerMeta,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextMMD(
+                        state.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            HorizontalDividerMMD()
+
+            if (state.isHost && state.pendingApprovals.isNotEmpty()) {
+                val pending = state.pendingApprovals.first()
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .border(2.dp, Color.Black, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        TextMMD(
+                            stringResource(R.string.wants_to_join, pending.name),
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (state.pendingApprovals.size > 1) {
+                            Spacer(Modifier.width(8.dp))
+                            TextMMD(
+                                stringResource(R.string.request_counter, 1, state.pendingApprovals.size),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SecondaryButton(
+                            stringResource(R.string.deny),
+                            Modifier.weight(1f),
+                            onClick = { onDenyUser(pending.aci) },
+                        )
+                        PrimaryButton(
+                            stringResource(R.string.allow),
+                            Modifier.weight(1f),
+                            onClick = { onApproveUser(pending.aci) },
+                        )
+                    }
+                }
+                HorizontalDividerMMD(thickness = 1.dp)
+            }
+
+            var confirmingRemove by remember(state.participants) { mutableStateOf<Long?>(null) }
+            LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                if (state.waitingForApproval) {
+                    item(key = "waiting_approval") {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 28.dp)) {
+                            TextMMD(
+                                stringResource(R.string.waiting_for_approval_title),
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            TextMMD(
+                                stringResource(R.string.waiting_for_approval_body),
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                        }
+                    }
+                } else if (state.participants.isEmpty()) {
+                    item(key = "alone") {
+                        TextMMD(
+                            stringResource(R.string.call_only_you),
+                            Modifier.padding(horizontal = 16.dp, vertical = 20.dp),
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
+                } else {
+                    item(key = "self") {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(56.dp)
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextMMD(
+                                stringResource(if (state.isHost) R.string.you_host_label else R.string.you_label),
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (state.muted) {
+                                Spacer(Modifier.width(8.dp))
+                                Icon(Icons.MicOff, stringResource(R.string.mute), Modifier.size(22.dp))
+                            }
+                        }
+                        DottedDivider()
+                    }
+                    items(state.participants.size, key = { state.participants[it].demuxId }) { i ->
+                        val p = state.participants[i]
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(56.dp)
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextMMD(
+                                p.name,
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (p.muted) {
+                                Spacer(Modifier.width(8.dp))
+                                Icon(Icons.MicOff, stringResource(R.string.mute), Modifier.size(22.dp))
+                            }
+                            if (state.isHost && onRemoveParticipant != null) {
+                                Spacer(Modifier.width(10.dp))
+                                val confirming = confirmingRemove == p.demuxId
+                                Box(
+                                    Modifier
+                                        .heightIn(min = 40.dp)
+                                        .then(
+                                            if (confirming) Modifier.background(Color.Black, RoundedCornerShape(8.dp))
+                                            else Modifier.border(1.dp, Color.Black, RoundedCornerShape(8.dp)),
+                                        )
+                                        .clickable {
+                                            if (confirming) {
+                                                confirmingRemove = null
+                                                onRemoveParticipant(p.demuxId)
+                                            } else {
+                                                confirmingRemove = p.demuxId
+                                            }
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TextMMD(
+                                        if (confirming) stringResource(R.string.confirm_remove) else stringResource(R.string.remove),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (confirming) Color.White else Color.Black,
+                                    )
+                                }
+                            }
+                        }
+                        DottedDivider()
+                    }
+                }
+            }
+
+            HorizontalDividerMMD(thickness = 1.dp)
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 16.dp, horizontal = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.Top,
+            ) {
+                CallButton(Icons.MicOff, stringResource(R.string.mute), filled = state.muted, outlined = false, compact = true) { onMute(!state.muted) }
+                CallButton(audioIcon, audioLabel, filled = audioFilled, outlined = audioOutlined, compact = true, onClick = onAudio)
+                CallButton(Icons.Phone, stringResource(R.string.leave_call), filled = false, lowered = true, compact = true, onClick = onEnd)
+            }
+        }
+        return
+    }
+
     Column(Modifier.fillMaxSize().background(Color.White), horizontalAlignment = Alignment.CenterHorizontally) {
         if (!state.incoming && onMinimize != null) {
             Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -614,7 +911,7 @@ fun CallScreen(
             state.name, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold,
             maxLines = 2, overflow = TextOverflow.Ellipsis,
         )
-        TextMMD("Signal", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium)
+        TextMMD(state.subtitle, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.weight(1f))
         if (state.incoming) {
             Row(Modifier.padding(bottom = 40.dp), verticalAlignment = Alignment.Top) {
@@ -623,29 +920,14 @@ fun CallScreen(
                 CallButton(Icons.Phone, stringResource(R.string.accept), filled = true, onClick = onAnswer)
             }
         } else {
-            val audioIcon = when {
-                !state.hasMultipleAudio -> Icons.Speaker
-                state.audioKind == CallAudioKindUi.Bluetooth -> Icons.Bluetooth
-                state.audioKind == CallAudioKindUi.Wired -> Icons.Headset
-                state.audioKind == CallAudioKindUi.Speaker -> Icons.Speaker
-                else -> Icons.Phone
-            }
-            val audioLabel = when {
-                !state.hasMultipleAudio -> stringResource(R.string.speaker)
-                state.audioLabel.isNotBlank() -> state.audioLabel
-                state.audioKind == CallAudioKindUi.Bluetooth -> stringResource(R.string.bluetooth)
-                state.audioKind == CallAudioKindUi.Wired -> stringResource(R.string.headset)
-                state.audioKind == CallAudioKindUi.Speaker -> stringResource(R.string.speaker)
-                else -> stringResource(R.string.phone_earpiece)
-            }
-            val audioFilled = if (state.hasMultipleAudio) state.audioKind != CallAudioKindUi.Earpiece else state.audioKind == CallAudioKindUi.Speaker
-            val audioOutlined = state.hasMultipleAudio && state.audioKind == CallAudioKindUi.Earpiece
             Row(Modifier.padding(bottom = 40.dp), verticalAlignment = Alignment.Top) {
                 CallButton(Icons.MicOff, stringResource(R.string.mute), filled = state.muted, outlined = false) { onMute(!state.muted) }
                 Spacer(Modifier.width(72.dp))
                 CallButton(audioIcon, audioLabel, filled = audioFilled, outlined = audioOutlined, onClick = onAudio)
             }
-            Box(Modifier.padding(bottom = 32.dp)) { CallButton(Icons.Phone, stringResource(R.string.end_call), filled = false, lowered = true, onClick = onEnd) }
+            Box(Modifier.padding(bottom = 32.dp)) {
+                CallButton(Icons.Phone, stringResource(R.string.end_call), filled = false, lowered = true, onClick = onEnd)
+            }
         }
     }
 }
@@ -689,15 +971,26 @@ fun ActiveCallBar(name: String, status: String, onReturn: () -> Unit) {
  * an outline with a lowered handset means hanging up; a bare icon is a switch that is off.
  */
 @Composable
-private fun CallButton(icon: ImageVector, label: String, filled: Boolean, outlined: Boolean = true, lowered: Boolean = false, onClick: () -> Unit) {
-    Column(Modifier.width(112.dp).clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
+private fun CallButton(
+    icon: ImageVector,
+    label: String,
+    filled: Boolean,
+    outlined: Boolean = true,
+    lowered: Boolean = false,
+    compact: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val circleSize = if (compact) 58.dp else 72.dp
+    val iconSize = if (compact) 28.dp else 36.dp
+    val width = if (compact) 96.dp else 112.dp
+    Column(Modifier.width(width).clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
-            Modifier.size(72.dp)
+            Modifier.size(circleSize)
                 .then(if (filled) Modifier.background(Color.Black, CircleShape) else if (outlined) Modifier.border(2.dp, Color.Black, CircleShape) else Modifier),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, null, Modifier.size(36.dp).then(if (lowered) Modifier.rotate(135f) else Modifier), tint = if (filled) Color.White else Color.Black)
+            Icon(icon, null, Modifier.size(iconSize).then(if (lowered) Modifier.rotate(135f) else Modifier), tint = if (filled) Color.White else Color.Black)
         }
-        TextMMD(label, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        TextMMD(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

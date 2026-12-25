@@ -1,25 +1,36 @@
 package com.kongeskog.still.ui
 
+import android.content.ClipboardManager
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.mudita.mmd.components.divider.HorizontalDividerMMD
 import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
 import androidx.compose.foundation.lazy.LazyColumn
@@ -33,6 +44,8 @@ fun ContactsScreen(
     contacts: List<ContactItem>, onBack: () -> Unit, title: String = stringResource(R.string.new_message),
     /** Set where starting a group is offered. */
     onNewGroup: (() -> Unit)? = null,
+    /** Set where creating or joining Signal Call Links is offered. */
+    onCallLinks: (() -> Unit)? = null,
     onOpen: (Long) -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
@@ -45,6 +58,7 @@ fun ContactsScreen(
         )
         LazyColumn(Modifier.fillMaxSize()) {
             if (onNewGroup != null && query.isBlank()) item(key = "group") { NavRow(stringResource(R.string.new_group), onClick = onNewGroup) }
+            if (onCallLinks != null && query.isBlank()) item(key = "call_links") { NavRow(stringResource(R.string.call_links), onClick = onCallLinks) }
             items(shown.size, key = { shown[it].id }) { i ->
                 val contact = shown[i]
                 ListRow(contact.name, contact.number, onClick = { onOpen(contact.id) })
@@ -401,6 +415,350 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
                     ListRow(if (state.updateDue) stringResource(R.string.update_due) else stringResource(R.string.up_to_date), stringResource(R.string.libraries_from, state.librariesUpdated))
                     NavRow(stringResource(R.string.library_checks), onClick = actions::checks)
                 }
+            }
+        }
+    }
+}
+
+// --- Signal Call Links ---
+
+data class CallLinkItem(
+    val roomId: String,
+    val name: String,
+    val url: String,
+    val requireApproval: Boolean,
+    val isAdmin: Boolean,
+)
+
+/** Lists saved/synced Signal Call Links, with actions to create a new link or paste an existing one. */
+@Composable
+fun CallLinksScreen(
+    links: List<CallLinkItem>,
+    onBack: () -> Unit,
+    onCreate: () -> Unit,
+    onOpenLink: () -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    Screen(stringResource(R.string.call_links), onBack, actions = {
+        BarPrimary(Icons.Plus, stringResource(R.string.new_call_link), onCreate)
+    }) {
+        LazyColumn(Modifier.fillMaxSize()) {
+            item(key = "open_link") {
+                NavRow(stringResource(R.string.open_call_link), onClick = onOpenLink)
+            }
+            if (links.isEmpty()) {
+                item(key = "empty") {
+                    TextMMD(
+                        stringResource(R.string.no_call_links_yet),
+                        Modifier.padding(16.dp),
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
+            } else {
+                items(links.size, key = { links[it].roomId }) { i ->
+                    val link = links[i]
+                    val title = link.name.ifBlank { stringResource(R.string.signal_call) }
+                    val approval = if (link.requireApproval) {
+                        stringResource(R.string.approval_required)
+                    } else {
+                        stringResource(R.string.open_to_anyone)
+                    }
+                    val detail = if (link.isAdmin) approval else "$approval · ${stringResource(R.string.call_link_guest)}"
+                    NavRow(title, detail) { onSelect(link.roomId) }
+                }
+            }
+        }
+    }
+}
+
+/** Creates a new Signal Call Link with an optional name and approval requirement. */
+@Composable
+fun CreateCallLinkScreen(
+    busy: Boolean,
+    error: String?,
+    onBack: () -> Unit,
+    onCreate: (name: String, requireApproval: Boolean) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    var requireApproval by remember { mutableStateOf(true) }
+    Screen(stringResource(R.string.new_call_link), onBack) {
+        TextFieldMMD(
+            value = name,
+            onValueChange = { name = it.take(64) },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            textStyle = MaterialTheme.typography.bodyLarge,
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
+            placeholder = { TextMMD(stringResource(R.string.call_name_optional), style = MaterialTheme.typography.bodyLarge) },
+        )
+        SwitchRow(stringResource(R.string.require_approval), requireApproval) { requireApproval = it }
+        if (error != null) {
+            TextMMD(error, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(16.dp))
+        PrimaryButton(
+            if (busy) stringResource(R.string.creating) else stringResource(R.string.create),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            enabled = !busy,
+        ) { onCreate(name.trim(), requireApproval) }
+    }
+}
+
+/** Paste a Signal Call Link URL manually (e.g. from SMS or email) to inspect and join it. */
+@Composable
+fun OpenCallLinkScreen(
+    error: String?,
+    onBack: () -> Unit,
+    onOpen: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var text by remember { mutableStateOf("") }
+    var pasteNotice by remember { mutableStateOf<String?>(null) }
+    val emptyNotice = stringResource(R.string.clipboard_empty)
+    Screen(stringResource(R.string.open_call_link), onBack) {
+        TextFieldMMD(
+            value = text,
+            onValueChange = {
+                text = it
+                pasteNotice = null
+            },
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            textStyle = MaterialTheme.typography.bodyLarge,
+            singleLine = true,
+            placeholder = { TextMMD(stringResource(R.string.paste_call_link), style = MaterialTheme.typography.bodyLarge) },
+        )
+        val shownError = error ?: pasteNotice
+        if (shownError != null) {
+            TextMMD(shownError, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SecondaryButton(
+                stringResource(R.string.paste),
+                Modifier.weight(1f),
+            ) {
+                val clip = context.getSystemService(ClipboardManager::class.java)
+                    ?.primaryClip
+                    ?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)
+                    ?.coerceToText(context)
+                    ?.toString()
+                    ?.trim()
+                if (!clip.isNullOrEmpty()) {
+                    text = clip
+                    pasteNotice = null
+                } else {
+                    pasteNotice = emptyNotice
+                }
+            }
+            PrimaryButton(
+                stringResource(R.string.open),
+                Modifier.weight(1f),
+                enabled = text.isNotBlank(),
+            ) { onOpen(text.trim()) }
+        }
+    }
+}
+
+/** Details, sharing, and host settings for one Signal Call Link. */
+@Composable
+fun CallLinkDetailsScreen(
+    link: CallLinkItem,
+    inCall: Boolean,
+    inThisCall: Boolean = false,
+    busy: Boolean,
+    copied: Boolean,
+    error: String?,
+    onBack: () -> Unit,
+    onJoin: () -> Unit,
+    onCopy: () -> Unit,
+    onSendToChat: () -> Unit,
+    onRename: () -> Unit,
+    onRequireApprovalChange: (Boolean) -> Unit,
+    onDelete: () -> Unit,
+) {
+    var confirmingDelete by remember(link.roomId) { mutableStateOf(false) }
+    val title = link.name.ifBlank { stringResource(R.string.signal_call) }
+    Screen(title, onBack, label = stringResource(R.string.call_link)) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .border(1.dp, Color.Black, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                TextMMD(
+                    link.url,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace, lineHeight = 19.sp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            PrimaryButton(
+                stringResource(if (inThisCall) R.string.return_to_call else R.string.join_call),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                enabled = inThisCall || (!inCall && !busy),
+                onClick = onJoin,
+            )
+            if (inCall && !inThisCall) {
+                TextMMD(
+                    stringResource(R.string.already_in_call_hint),
+                    Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SecondaryButton(
+                    if (copied) stringResource(R.string.copied) else stringResource(R.string.copy),
+                    Modifier.weight(1f),
+                    onClick = onCopy,
+                )
+                SecondaryButton(
+                    stringResource(R.string.send),
+                    Modifier.weight(1f),
+                    onClick = onSendToChat,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            HorizontalDividerMMD(thickness = 1.dp)
+            if (error != null) {
+                TextMMD(
+                    error,
+                    Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                DottedDivider()
+            }
+            if (link.isAdmin) {
+                NavRow(stringResource(R.string.call_name), title, onClick = onRename)
+                SwitchRow(stringResource(R.string.require_approval), link.requireApproval) {
+                    if (!busy) onRequireApprovalChange(it)
+                }
+                ListRow(
+                    if (confirmingDelete) stringResource(R.string.tap_again_to_delete) else stringResource(R.string.delete_link),
+                    onClick = {
+                        if (!busy) {
+                            if (confirmingDelete) {
+                                confirmingDelete = false
+                                onDelete()
+                            } else {
+                                confirmingDelete = true
+                            }
+                        }
+                    },
+                )
+            } else {
+                ListRow(
+                    stringResource(R.string.require_approval),
+                    if (link.requireApproval) stringResource(R.string.approval_required) else stringResource(R.string.open_to_anyone),
+                )
+                ListRow(stringResource(R.string.call_link_not_admin), bold = false)
+            }
+        }
+    }
+}
+
+sealed interface CallLinkLobbyUi {
+    data object Loading : CallLinkLobbyUi
+    data class Ready(
+        val name: String,
+        val requireApproval: Boolean,
+        val activeCount: Int,
+        val url: String,
+        val isAdmin: Boolean = false,
+    ) : CallLinkLobbyUi
+    data class Error(val message: String, val retryable: Boolean = true) : CallLinkLobbyUi
+}
+
+/** Pre-join screen for inspecting a Signal Call Link before connecting audio. */
+@Composable
+fun CallLinkLobbyScreen(
+    state: CallLinkLobbyUi,
+    inCall: Boolean,
+    inThisCall: Boolean = false,
+    onBack: () -> Unit,
+    onJoin: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    Screen(stringResource(R.string.signal_call), onBack, label = stringResource(R.string.call_link)) {
+        when (state) {
+            CallLinkLobbyUi.Loading -> {
+                TextMMD(stringResource(R.string.checking_link), Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
+            }
+            is CallLinkLobbyUi.Error -> {
+                TextMMD(state.message, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
+                if (state.retryable) {
+                    SecondaryButton(
+                        stringResource(R.string.try_again),
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        onClick = onRetry,
+                    )
+                }
+            }
+            is CallLinkLobbyUi.Ready -> {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    TextMMD(
+                        state.name.ifBlank { stringResource(R.string.signal_call) },
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    val approvalText = if (state.requireApproval) {
+                        stringResource(R.string.approval_required)
+                    } else {
+                        stringResource(R.string.open_to_anyone)
+                    }
+                    val countText = if (state.activeCount > 0) {
+                        stringResource(R.string.in_call_count, state.activeCount)
+                    } else {
+                        stringResource(R.string.call_empty)
+                    }
+                    TextMMD("$approvalText · $countText", style = MaterialTheme.typography.bodyLarge)
+                    Spacer(Modifier.height(4.dp))
+                    TextMMD(stringResource(R.string.audio_only_call), style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(24.dp))
+                    val joinLabel = when {
+                        inThisCall -> stringResource(R.string.return_to_call)
+                        state.requireApproval && !state.isAdmin -> stringResource(R.string.ask_to_join)
+                        else -> stringResource(R.string.join_call)
+                    }
+                    PrimaryButton(
+                        joinLabel,
+                        Modifier.fillMaxWidth(),
+                        enabled = inThisCall || !inCall,
+                        onClick = onJoin,
+                    )
+                    if (inCall && !inThisCall) {
+                        Spacer(Modifier.height(10.dp))
+                        TextMMD(stringResource(R.string.already_in_call_hint), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Picks an existing conversation to send a Signal Call Link to. */
+@Composable
+fun SendCallLinkPickerScreen(
+    threads: List<ThreadItem>,
+    onBack: () -> Unit,
+    onPick: (Long) -> Unit,
+) {
+    Screen(stringResource(R.string.send_call_link_to), onBack) {
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(threads.size, key = { threads[it].id }) { i ->
+                val t = threads[i]
+                ListRow(t.title, onClick = { onPick(t.id) })
             }
         }
     }
