@@ -266,7 +266,7 @@ fun ConversationScreen(
         if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex, Int.MAX_VALUE / 2)
     }
 
-    Screen(title, onBack, label, onTitle = onDetails, actions = {
+    Screen(title, onBack, label, onTitle = onDetails, showVoiceBar = false, actions = {
         if (onCall != null) BarAction(Icons.Phone, stringResource(R.string.call), onCall)
         BarAction(Icons.More, stringResource(R.string.details), onDetails)
     }) {
@@ -301,38 +301,46 @@ fun ConversationScreen(
             }
             HorizontalDividerMMD(thickness = 2.dp)
         }
-        if (messages.isEmpty()) {
-            Spacer(Modifier.weight(1f).fillMaxWidth().then(tapToDismiss))
-        } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f).fillMaxWidth().then(tapToDismiss).onSizeChanged { size ->
-                    // The keyboard takes height from the bottom; keep the newest text in view.
-                    val lost = height - size.height
-                    height = size.height
-                    if (lost > 0) scope.launch { list.scrollBy(lost.toFloat()) }
-                },
-                state = list,
-                contentPadding = PaddingValues(12.dp, 12.dp),
-                verticalArrangement = Arrangement.spacedBy(0.dp, Alignment.Bottom),
-            ) {
-                if (onLoadEarlier != null) {
-                    item(key = "earlier") {
-                        Box(Modifier.fillMaxWidth().height(48.dp).clickable(onClick = onLoadEarlier), contentAlignment = Alignment.Center) {
-                            TextMMD(stringResource(R.string.load_earlier), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+        val voiceBar = LocalVoicePlayerBar.current
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (messages.isEmpty()) {
+                Spacer(Modifier.fillMaxSize().then(tapToDismiss))
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().then(tapToDismiss).onSizeChanged { size ->
+                        // The keyboard takes height from the bottom; keep the newest text in view.
+                        val lost = height - size.height
+                        height = size.height
+                        if (lost > 0) scope.launch { list.scrollBy(lost.toFloat()) }
+                    },
+                    state = list,
+                    contentPadding = PaddingValues(12.dp, 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp, Alignment.Bottom),
+                ) {
+                    if (onLoadEarlier != null) {
+                        item(key = "earlier") {
+                            Box(Modifier.fillMaxWidth().height(48.dp).clickable(onClick = onLoadEarlier), contentAlignment = Alignment.Center) {
+                                TextMMD(stringResource(R.string.load_earlier), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
-                }
-                items(messages.size, key = { messages[it].id }) { index ->
-                    val item = messages[index]
-                    val topGap = when {
-                        index == 0 -> 0.dp
-                        item.groupedWithPrev -> 4.dp
-                        else -> 16.dp
+                    items(messages.size, key = { messages[it].id }) { index ->
+                        val item = messages[index]
+                        val topGap = when {
+                            index == 0 -> 0.dp
+                            item.groupedWithPrev -> 4.dp
+                            else -> 16.dp
+                        }
+                        Bubble(
+                            item, showSenders, largeText, voicePlayback, topGap,
+                            onMessage, onRetry, onAttachment, onOpenCallLink, onVoiceSpeed, onVoiceSeek, dismissKeyboard,
+                        )
                     }
-                    Bubble(
-                        item, showSenders, largeText, voicePlayback, topGap,
-                        onMessage, onRetry, onAttachment, onOpenCallLink, onVoiceSpeed, onVoiceSeek, dismissKeyboard,
-                    )
+                }
+            }
+            if (voiceBar != null) {
+                Box(Modifier.fillMaxWidth().align(Alignment.TopCenter)) {
+                    voiceBar()
                 }
             }
         }
@@ -792,7 +800,7 @@ fun VoicePlayerBar(
         durationMs > 0 -> formatVoiceRemaining(positionMs, durationMs)
         else -> stringResource(R.string.voice_note)
     }
-    Column(Modifier.fillMaxWidth().background(Color.White)) {
+    Column(Modifier.fillMaxWidth().background(Color.White).pointerInput(Unit) { detectTapGestures {} }) {
         Row(
             Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,

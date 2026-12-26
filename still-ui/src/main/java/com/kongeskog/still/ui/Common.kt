@@ -164,6 +164,8 @@ fun Screen(
     /** The small line above the title, as "SMS" sits above a name in Messages. */
     label: String? = null,
     onTitle: (() -> Unit)? = null,
+    /** Set false when the screen hosts [LocalVoicePlayerBar] itself (e.g. as an overlay over messages). */
+    showVoiceBar: Boolean = true,
     actions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -182,7 +184,7 @@ fun Screen(
             actions()
         }
         HorizontalDividerMMD()
-        LocalVoicePlayerBar.current?.invoke()
+        if (showVoiceBar) LocalVoicePlayerBar.current?.invoke()
         content()
     }
 }
