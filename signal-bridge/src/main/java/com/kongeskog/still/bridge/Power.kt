@@ -6,11 +6,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
-import android.provider.Settings
 import com.kongeskog.still.bridge.rust.FfiPlatformPower
 import java.util.concurrent.atomic.AtomicLong
 
@@ -68,13 +66,6 @@ internal class Power(private val context: Context) : FfiPlatformPower {
 
     override fun holdWakelock(millis: Long) = hold(millis)
     override fun releaseWakelock() = release()
-
-    /** True once the user has exempted Still from battery optimisation, which Doze needs. */
-    fun isUnrestricted(): Boolean = manager.isIgnoringBatteryOptimizations(context.packageName)
-
-    /** The system dialog that asks for that exemption. */
-    fun unrestrictedIntent(): Intent =
-        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
 
     /**
      * A plain thread sleep does not advance while the CPU is suspended. This one also sets
