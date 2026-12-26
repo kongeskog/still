@@ -13,9 +13,10 @@ import java.util.Base64
 object CallLinks {
     private const val ROOT_KEY_PARAM = "key"
     const val HTTPS_PREFIX = "https://signal.link/call/#key="
-    private const val SGNL_PREFIX = "sgnl://signal.link/call/#key="
-    private const val LEGACY_HTTPS_PREFIX = "https://signal.link/call#key="
-    private const val LEGACY_SGNL_PREFIX = "sgnl://signal.link/call#key="
+    private const val HTTPS_BASE = "https://signal.link/call/#"
+    private const val SGNL_BASE = "sgnl://signal.link/call/#"
+    private const val LEGACY_HTTPS_BASE = "https://signal.link/call#"
+    private const val LEGACY_SGNL_BASE = "sgnl://signal.link/call#"
 
     private val KEY_CHARS = Regex("^[A-Za-z0-9-]+$")
     private val URL_IN_TEXT = Regex(
@@ -25,10 +26,10 @@ object CallLinks {
     private const val TRAILING_PUNCTUATION = ".,!?;:)>]\"'"
 
     private fun hasValidPrefix(url: String): Boolean =
-        url.startsWith(HTTPS_PREFIX, ignoreCase = true) ||
-            url.startsWith(SGNL_PREFIX, ignoreCase = true) ||
-            url.startsWith(LEGACY_HTTPS_PREFIX, ignoreCase = true) ||
-            url.startsWith(LEGACY_SGNL_PREFIX, ignoreCase = true)
+        url.startsWith(HTTPS_BASE, ignoreCase = true) ||
+            url.startsWith(SGNL_BASE, ignoreCase = true) ||
+            url.startsWith(LEGACY_HTTPS_BASE, ignoreCase = true) ||
+            url.startsWith(LEGACY_SGNL_BASE, ignoreCase = true)
 
     /**
      * Extracts and validates the raw key string from a Signal Call Link URL without invoking

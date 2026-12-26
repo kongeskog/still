@@ -235,19 +235,23 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
     let current: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match current {
         0 => {
-            conn.execute_batch(CREATE_V12_SQL)?;
-            conn.execute_batch(CREATE_V13_CALL_LINK_SQL)?;
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(CREATE_V12_SQL)?;
+            tx.execute_batch(CREATE_V13_CALL_LINK_SQL)?;
+            tx.execute(
                 "INSERT OR REPLACE INTO room_master_table (id, identity_hash) VALUES (42, ?1)",
                 [ROOM_V12_IDENTITY_HASH],
             )?;
-            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            tx.commit()?;
             Ok(())
         }
         SCHEMA_VERSION_V12 => {
-            verify_tables_exist(conn, SCHEMA_VERSION_V12, V12_TABLES)?;
-            conn.execute_batch(CREATE_V13_CALL_LINK_SQL)?;
-            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            let tx = conn.unchecked_transaction()?;
+            verify_tables_exist(&tx, SCHEMA_VERSION_V12, V12_TABLES)?;
+            tx.execute_batch(CREATE_V13_CALL_LINK_SQL)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+            tx.commit()?;
             Ok(())
         }
         SCHEMA_VERSION => {

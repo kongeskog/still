@@ -403,6 +403,7 @@ class MainActivity : ComponentActivity() {
         val wantAnswer by requestedAnswerCall
         LaunchedEffect(call.phase) {
             if (call.phase != CallPhase.Idle) {
+                if (recorder.since.value != null) recorder.cancel()
                 player.pause()
             }
             if (call.phase == CallPhase.Idle || call.phase == CallPhase.Incoming) {
@@ -444,6 +445,10 @@ class MainActivity : ComponentActivity() {
                 callMinimized = false
                 pickingAudio = false
             } else {
+                if (call.phase != CallPhase.Idle && call.phase != CallPhase.Incoming) {
+                    callMinimized = true
+                    pickingAudio = false
+                }
                 push(Nav.CallLinkLobby(url))
             }
         }
@@ -528,40 +533,47 @@ class MainActivity : ComponentActivity() {
 
         val voicePlayback = player.state.value
         val activeVoice = voicePlayback.active
-        val voiceBar: (@Composable () -> Unit)? = if (call.phase == CallPhase.Idle && activeVoice != null) {
-            {
-                val activeProgress = voicePlayback.progress[activeVoice.attachmentId]
-                VoicePlayerBar(
-                    title = activeVoice.title,
-                    positionMs = activeProgress?.positionMs ?: 0,
-                    durationMs = activeProgress?.durationMs ?: AttachmentMedia.cachedDurationMs(activeVoice.path) ?: 0,
-                    playing = voicePlayback.playingId == activeVoice.attachmentId,
-                    speed = voicePlayback.speed,
-                    onTogglePlay = { player.toggleActive(lifecycleScope, client::readAttachmentBytes) },
-                    onSpeed = player::cycleSpeed,
-                    onDismiss = player::dismissBar,
-                    onOpen = {
-                        if ((top as? Nav.Chat)?.thread != activeVoice.threadId) {
-                            stack.clear()
-                            stack.addAll(listOf(Nav.Threads, Nav.Chat(activeVoice.threadId)))
-                        }
-                    },
-                )
+        val topBanner: (@Composable () -> Unit)? = when {
+            call.phase != CallPhase.Idle -> {
+                val barStatus = if (call.isHost && call.pendingApprovals.isNotEmpty()) {
+                    "${getString(R.string.app_pending_count, call.pendingApprovals.size)} · $callStatus"
+                } else {
+                    callStatus
+                }
+                {
+                    ActiveCallBar(
+                        name = call.name,
+                        status = barStatus,
+                        onReturn = { callMinimized = false; pickingAudio = false },
+                    )
+                }
             }
-        } else {
-            null
+            activeVoice != null -> {
+                {
+                    val activeProgress = voicePlayback.progress[activeVoice.attachmentId]
+                    VoicePlayerBar(
+                        title = activeVoice.title,
+                        positionMs = activeProgress?.positionMs ?: 0,
+                        durationMs = activeProgress?.durationMs ?: AttachmentMedia.cachedDurationMs(activeVoice.path) ?: 0,
+                        playing = voicePlayback.playingId == activeVoice.attachmentId,
+                        speed = voicePlayback.speed,
+                        onTogglePlay = { player.toggleActive(lifecycleScope, client::readAttachmentBytes) },
+                        onSpeed = player::cycleSpeed,
+                        onDismiss = player::dismissBar,
+                        onOpen = {
+                            if ((top as? Nav.Chat)?.thread != activeVoice.threadId) {
+                                stack.clear()
+                                stack.addAll(listOf(Nav.Threads, Nav.Chat(activeVoice.threadId)))
+                            }
+                        },
+                    )
+                }
+            }
+            else -> null
         }
 
-        Column(Modifier.fillMaxSize()) {
-            if (call.phase != CallPhase.Idle) {
-                ActiveCallBar(
-                    name = call.name,
-                    status = callStatus,
-                    onReturn = { callMinimized = false; pickingAudio = false },
-                )
-            }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-            CompositionLocalProvider(LocalVoicePlayerBar provides voiceBar) {
+        Box(Modifier.fillMaxSize()) {
+            CompositionLocalProvider(LocalVoicePlayerBar provides topBanner) {
         when (top) {
             Nav.Archived -> {
                 val archivedThreads by remember { client.threads(archived = true) }.collectAsState(lastArchived)
@@ -912,6 +924,7 @@ class MainActivity : ComponentActivity() {
                             url = current.url,
                             requireApproval = current.requireApproval,
                             isAdmin = current.isAdmin,
+                            revoked = current.revoked,
                         ),
                         inCall = call.phase != CallPhase.Idle,
                         inThisCall = inThisCall,
@@ -970,11 +983,26 @@ class MainActivity : ComponentActivity() {
             }
             is Nav.RenameCallLink -> {
                 val link by remember(top.roomId) { client.callLink(top.roomId) }.collectAsState(null)
+                var busy by remember(top.roomId) { mutableStateOf(false) }
+                var error by remember(top.roomId) { mutableStateOf<String?>(null) }
                 link?.let { current ->
-                    RenameScreen(getString(R.string.app_call_name), current.name, onBack = pop) { newName ->
+                    RenameScreen(
+                        title = getString(R.string.app_call_name),
+                        current = current.name,
+                        onBack = pop,
+                        maxLength = 64,
+                        busy = busy,
+                        error = error,
+                        allowBlank = true,
+                    ) { newName ->
+                        if (busy) return@RenameScreen
+                        busy = true
+                        error = null
                         scope.launch {
-                            client.updateCallLinkName(current.roomId, newName)
-                            pop()
+                            val ok = client.updateCallLinkName(current.roomId, newName)
+                            busy = false
+                            if (ok) pop()
+                            else error = getString(com.kongeskog.still.ui.R.string.call_link_update_failed)
                         }
                     }
                 }
@@ -1040,7 +1068,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-            }
             }
         }
     }

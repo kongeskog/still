@@ -224,17 +224,18 @@ internal object Notifier {
     private const val CALL_ID = 2
 
     /** Rings through the lock screen: the notification opens the call screen full-screen. */
-    fun incomingCall(context: Context, threadId: Long, name: String) {
+    fun incomingCall(context: Context, threadId: Long, name: String, isGroup: Boolean = false) {
         val manager = context.getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CALL_CHANNEL, context.getString(R.string.channel_calls), NotificationManager.IMPORTANCE_HIGH).apply { setSound(null, null) })
         val fullScreen = openCall(context, answer = false)
         val answerIntent = openCall(context, answer = true)
         val declineIntent = callAction(context, CallActionReceiver.ACTION_DECLINE, REQ_DECLINE)
         val caller = Person.Builder().setName(name.ifBlank { "Signal" }).setImportant(true).build()
+        val incomingText = context.getString(if (isGroup) R.string.incoming_group_call else R.string.incoming_call)
         val builder = Notification.Builder(context, CALL_CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_still)
             .setContentTitle(name)
-            .setContentText(context.getString(R.string.incoming_call))
+            .setContentText(incomingText)
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)
             .setContentIntent(fullScreen)
@@ -253,7 +254,8 @@ internal object Notifier {
         val statusText = when (call.phase) {
             CallPhase.Calling -> context.getString(R.string.call_calling)
             CallPhase.Ringing -> context.getString(R.string.call_ringing)
-            CallPhase.Connecting, CallPhase.WaitingApproval -> context.getString(R.string.call_connecting)
+            CallPhase.Connecting -> context.getString(R.string.call_connecting)
+            CallPhase.WaitingApproval -> context.getString(R.string.call_waiting_approval)
             else -> context.getString(R.string.ongoing_call)
         }
         val builder = Notification.Builder(context, ONGOING_CALL_CHANNEL)

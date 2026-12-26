@@ -379,7 +379,7 @@ pub struct FfiCreateCallLinkAuth {
 }
 
 #[data]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FfiCallLinkRow {
     pub room_id: String,
     pub root_key: Vec<u8>,
@@ -388,6 +388,20 @@ pub struct FfiCallLinkRow {
     pub require_approval: bool,
     pub revoked: bool,
     pub created_at: i64,
+}
+
+impl std::fmt::Debug for FfiCallLinkRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiCallLinkRow")
+            .field("room_id", &self.room_id)
+            .field("root_key_len", &self.root_key.len())
+            .field("has_admin_passkey", &self.admin_passkey.is_some())
+            .field("name_len", &self.name.len())
+            .field("require_approval", &self.require_approval)
+            .field("revoked", &self.revoked)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 // --- Platform & Event Callback Traits ---

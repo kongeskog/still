@@ -781,16 +781,15 @@ class DemoActivity : ComponentActivity() {
                         onSelect = {},
                         onBack = {},
                     )
-                    "chat-call" -> Column(Modifier.fillMaxSize()) {
-                        ActiveCallBar("Ada Lovelace", "2:41", onReturn = {})
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
-                            ConversationScreen(
-                                "Book club", "Signal · 1 wk", bubbles, showSenders = true, largeText = false, enterSends = false,
-                                replyingTo = null, onCancelReply = {},
-                                onBack = {}, onDetails = {}, onMessage = {}, onRetry = {}, onTyping = {},
-                                onSend = { _ -> },
-                            )
-                        }
+                    "chat-call" -> CompositionLocalProvider(
+                        LocalVoicePlayerBar provides { ActiveCallBar("Ada Lovelace", "2:41", onReturn = {}) },
+                    ) {
+                        ConversationScreen(
+                            "Book club", "Signal · 1 wk", bubbles, showSenders = true, largeText = false, enterSends = false,
+                            replyingTo = null, onCancelReply = {},
+                            onBack = {}, onDetails = {}, onMessage = {}, onRetry = {}, onTyping = {},
+                            onSend = { _ -> },
+                        )
                     }
                     "call-in" -> CallScreen(
                         CallUi("Ada Lovelace", "Incoming call…", incoming = true, muted = false),

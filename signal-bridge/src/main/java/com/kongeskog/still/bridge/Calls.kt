@@ -175,6 +175,8 @@ internal class Calls(
     private val signalingExecutor = Executors.newSingleThreadExecutor { Thread(it, "still-call-sig").apply { isDaemon = true } }
     // Dedicated IO worker for TURN, membership proofs, call-link ZK auth, and name lookups.
     private val ioExecutor = Executors.newSingleThreadExecutor { Thread(it, "still-call-io").apply { isDaemon = true } }
+    // Delayed scheduler for post-leave SFU re-peek after teardown.
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { Thread(it, "still-call-sched").apply { isDaemon = true } }
     // Bounded parallel pool for RingRTC's SFU HTTPS proxy so peek/read/join never serialize.
     private val httpCounter = AtomicInteger(1)
     private val httpExecutor = Executors.newFixedThreadPool(4) {
@@ -249,11 +251,15 @@ internal class Calls(
     private var activeCallLinkIsHost: Boolean = false
     private val groupPeekCache = HashMap<Long, GroupCallPeek>()
     private val displayNameCache = HashMap<String, String>()
+    private val recentApprovalActions = HashMap<String, Long>()
     private var state = CallState()
     private var ringtone: CallRingtones.Handle? = null
     private var ringback: ToneGenerator? = null
 
-    private fun isBusy(): Boolean = peer != null || activeGroupCall != null || pendingGroupRing != null
+    private fun isMultiPartyBusy(): Boolean =
+        activeGroupCall != null || pendingGroupRing != null || activeCallLinkRoomId != null || activeGroupThreadId != 0L
+
+    private fun isBusy(): Boolean = peer != null || isMultiPartyBusy() || state.phase != CallPhase.Idle
 
     private fun update(change: (CallState) -> CallState) {
         state = change(state)
@@ -314,6 +320,17 @@ internal class Calls(
                     Log.w(TAG, "Receiving opaque call message failed: ${t.javaClass.simpleName}")
                 }
             }
+        }
+        if (isMultiPartyBusy()) {
+            // Never let 1:1 signaling disturb an active group call, call link, or incoming group ring.
+            call.offer?.let { offer ->
+                if (peerFor(aci, offer.callId) != null) {
+                    signalingExecutor.execute {
+                        runCatching { core.sendCallBusy(aci, offer.callId, null) }
+                    }
+                }
+            }
+            return@run
         }
         call.offer?.let { offer ->
             val remote = peerFor(aci, offer.callId) ?: run {
@@ -424,7 +441,7 @@ internal class Calls(
         if (info.blocked) return
 
         val alreadyActive = (groupPeekCache[threadId]?.activeCount ?: 0) > 0
-        val willRing = ringIfEmpty && !alreadyActive && info.memberCount <= GROUP_RING_MAX_MEMBERS
+        val willRing = ringIfEmpty && !alreadyActive && info.memberCount in 1..GROUP_RING_MAX_MEMBERS
 
         callWakeLock.acquire(2 * 3600_000L)
         startAudioMonitoring()
@@ -474,7 +491,7 @@ internal class Calls(
         }
         activeGroupCall = gc
         try {
-            gc.setOutgoingAudioMuted(false)
+            gc.setOutgoingAudioMuted(state.muted)
             gc.setOutgoingVideoMuted(true, false)
             gc.connect()
             groupJoinRequested = true
@@ -487,37 +504,50 @@ internal class Calls(
     }
 
     /** Peeks an active group call for [threadId] and emits participant count via [onGroupPeek]. */
-    fun peekGroupCall(threadId: Long) {
+    fun peekGroupCall(threadId: Long, delayMs: Long = 0L) {
         if (manager == null) return
-        ioExecutor.execute {
-            try {
-                val proof = core.groupCallMembershipProof(threadId)
-                val ciphers = core.groupCallMemberCiphers(threadId)
-                val members = ciphers.mapNotNull { entry ->
-                    runCatching { GroupCall.GroupMemberInfo(UUID.fromString(entry.aci), entry.ciphertext) }.getOrNull()
-                }
-                val sfu = core.sfuUrl()
-                executor.execute {
-                    val engine = manager ?: return@execute
-                    try {
-                        engine.peekGroupCall(sfu, proof, members) { peek ->
-                            executor.execute {
-                                val result = GroupCallPeek(
-                                    threadId = threadId,
-                                    activeCount = peek.deviceCountExcludingPendingDevices.toInt().coerceAtLeast(peek.joinedMembers.size),
-                                    eraId = peek.eraId,
-                                )
-                                groupPeekCache[threadId] = result
-                                onGroupPeek(result)
-                            }
-                        }
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "peekGroupCall failed: ${t.javaClass.simpleName}")
+        val task = Runnable {
+            ioExecutor.execute {
+                try {
+                    val proof = core.groupCallMembershipProof(threadId)
+                    val ciphers = core.groupCallMemberCiphers(threadId)
+                    val members = ciphers.mapNotNull { entry ->
+                        runCatching { GroupCall.GroupMemberInfo(UUID.fromString(entry.aci), entry.ciphertext) }.getOrNull()
                     }
+                    val sfu = core.sfuUrl()
+                    executor.execute {
+                        val engine = manager ?: return@execute
+                        try {
+                            engine.peekGroupCall(sfu, proof, members) { peek ->
+                                executor.execute {
+                                    val rawCount = peek.deviceCountExcludingPendingDevices.toInt()
+                                        .coerceAtLeast(peek.joinedMembers.size)
+                                    val onlySelfGhost = !isBusy() &&
+                                        rawCount == 1 &&
+                                        peek.joinedMembers.size == 1 &&
+                                        peek.joinedMembers.first().toString().equals(selfAci, ignoreCase = true)
+                                    val result = GroupCallPeek(
+                                        threadId = threadId,
+                                        activeCount = if (onlySelfGhost) 0 else rawCount,
+                                        eraId = peek.eraId,
+                                    )
+                                    groupPeekCache[threadId] = result
+                                    onGroupPeek(result)
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "peekGroupCall failed: ${t.javaClass.simpleName}")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.d(TAG, "Group call peek skipped: ${t.javaClass.simpleName}")
                 }
-            } catch (t: Throwable) {
-                Log.d(TAG, "Group call peek skipped: ${t.javaClass.simpleName}")
             }
+        }
+        if (delayMs > 0L) {
+            runCatching { scheduler.schedule(task, delayMs, TimeUnit.MILLISECONDS) }
+        } else {
+            task.run()
         }
     }
 
@@ -603,7 +633,7 @@ internal class Calls(
                     }
                     activeGroupCall = gc
                     try {
-                        gc.setOutgoingAudioMuted(false)
+                        gc.setOutgoingAudioMuted(state.muted)
                         gc.setOutgoingVideoMuted(true, false)
                         gc.connect()
                         groupJoinRequested = true
@@ -624,6 +654,7 @@ internal class Calls(
         val uuid = runCatching { UUID.fromString(aci) }.getOrNull() ?: return@execute
         try {
             gc.approveUser(uuid)
+            recentApprovalActions[aci.lowercase()] = SystemClock.elapsedRealtime()
             update { s -> s.copy(pendingApprovals = s.pendingApprovals.filterNot { it.aci.equals(aci, ignoreCase = true) }) }
         } catch (t: Throwable) {
             Log.w(TAG, "approveUser failed: ${t.javaClass.simpleName}")
@@ -636,6 +667,7 @@ internal class Calls(
         val uuid = runCatching { UUID.fromString(aci) }.getOrNull() ?: return@execute
         try {
             gc.denyUser(uuid)
+            recentApprovalActions[aci.lowercase()] = SystemClock.elapsedRealtime()
             update { s -> s.copy(pendingApprovals = s.pendingApprovals.filterNot { it.aci.equals(aci, ignoreCase = true) }) }
         } catch (t: Throwable) {
             Log.w(TAG, "denyUser failed: ${t.javaClass.simpleName}")
@@ -688,6 +720,9 @@ internal class Calls(
         if (!result.isSuccess || result.value == null) {
             val status = result.status.toInt()
             return if (status == PeekInfo.INVALID_CALL_LINK_STATUS.toInt() || status == 404 || status == 410) {
+                if (stored != null) {
+                    runCatching { core.revokeCallLink(roomId) }
+                }
                 CallLinkReadResult.Revoked
             } else {
                 CallLinkReadResult.Failed(status)
@@ -777,28 +812,37 @@ internal class Calls(
         // Preserve the server-updated root key (contains V1 epoch bytes when issued).
         val finalRootKey = result.value!!.rootKey ?: initialRootKey
         val roomId = CallLinks.roomIdString(finalRootKey)
-        val finalName = name.trim()
-        if (finalName.isNotEmpty()) {
-            updateCallLinkNameBlocking(roomId, finalRootKey.keyBytes, adminPasskey, finalName)
+        val requestedName = name.trim()
+        val savedName = if (requestedName.isNotEmpty() &&
+            updateCallLinkNameBlocking(roomId, finalRootKey.keyBytes, adminPasskey, requestedName)
+        ) {
+            requestedName
+        } else {
+            ""
         }
         val now = System.currentTimeMillis()
         val row = FfiCallLinkRow(
             roomId = roomId,
             rootKey = finalRootKey.keyBytes,
             adminPasskey = adminPasskey,
-            name = finalName,
+            name = savedName,
             requireApproval = requireApproval,
             revoked = false,
             createdAt = now,
         )
-        runCatching { core.saveCallLink(row, syncToStorage = true) }
+        try {
+            core.saveCallLink(row, syncToStorage = true)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Saving created call link failed: ${t.javaClass.simpleName}")
+            return CallLinkCreateResult.Failed(-1)
+        }
         return CallLinkCreateResult.Created(
             CallLinkSummary(
                 roomId = roomId,
                 url = CallLinks.formatUrl(finalRootKey),
                 rootKeyBytes = finalRootKey.keyBytes,
                 adminPasskey = adminPasskey,
-                name = finalName,
+                name = savedName,
                 requireApproval = requireApproval,
                 revoked = false,
                 createdAt = now,
@@ -937,16 +981,30 @@ internal class Calls(
             val tid = activeGroupThreadId
             val era = lastGroupEraId
             val wasAnnounced = announcedGroupJoin
+            val wasAlone = state.participants.isEmpty()
             activeGroupCall = null
             disposeGroupCall(gc)
             if (tid != 0L && wasAnnounced) {
-                runCatching { core.sendGroupCallUpdate(tid, era) }
+                sendGroupCallUpdateAsync(tid, era)
+            }
+            if (tid != 0L && wasAlone) {
+                val empty = GroupCallPeek(tid, 0, era)
+                groupPeekCache[tid] = empty
+                onGroupPeek(empty)
             }
             ended()
-            if (tid != 0L) peekGroupCall(tid)
+            if (tid != 0L) peekGroupCall(tid, delayMs = 1500L)
             return@execute
         }
-        if (peer == null && state.phase == CallPhase.Idle) return@execute
+        if (activeCallLinkRoomId != null || activeGroupThreadId != 0L) {
+            // Cancelled while ZK auth or group setup was still running on ioExecutor.
+            ended()
+            return@execute
+        }
+        if (peer == null) {
+            if (state.phase != CallPhase.Idle) ended()
+            return@execute
+        }
         if (engine == null) {
             ended()
             return@execute
@@ -962,10 +1020,11 @@ internal class Calls(
     fun setMuted(muted: Boolean) = executor.execute {
         try {
             val gc = activeGroupCall
-            if (gc != null) {
-                gc.setOutgoingAudioMuted(muted)
-            } else {
-                manager?.setAudioEnable(!muted)
+            when {
+                gc != null -> gc.setOutgoingAudioMuted(muted)
+                activeCallLinkRoomId != null || activeGroupThreadId != 0L -> Unit
+                peer != null -> manager?.setAudioEnable(!muted)
+                else -> return@execute
             }
             update { it.copy(muted = muted) }
         } catch (t: Throwable) {
@@ -1014,7 +1073,14 @@ internal class Calls(
         try { manager?.close() } catch (_: Throwable) { }
         signalingExecutor.shutdown()
         ioExecutor.shutdown()
+        scheduler.shutdown()
         httpExecutor.shutdown()
+    }
+
+    private fun sendGroupCallUpdateAsync(threadId: Long, eraId: String?) {
+        signalingExecutor.execute {
+            runCatching { core.sendGroupCallUpdate(threadId, eraId) }
+        }
     }
 
     private fun disposeGroupCall(gc: GroupCall) {
@@ -1202,6 +1268,13 @@ internal class Calls(
                     core.groupCallMembershipProof(tid)
                 } catch (t: Throwable) {
                     Log.w(TAG, "Group membership proof fetch failed: ${t.javaClass.simpleName}")
+                    executor.execute {
+                        if (groupCall === activeGroupCall && state.phase != CallPhase.Active) {
+                            activeGroupCall = null
+                            disposeGroupCall(groupCall)
+                            ended()
+                        }
+                    }
                     return@execute
                 }
                 executor.execute {
@@ -1288,7 +1361,7 @@ internal class Calls(
                     if (eraId != null) lastGroupEraId = eraId
                     if (activeGroupThreadId != 0L && !announcedGroupJoin) {
                         announcedGroupJoin = true
-                        runCatching { core.sendGroupCallUpdate(activeGroupThreadId, eraId) }
+                        sendGroupCallUpdateAsync(activeGroupThreadId, eraId)
                     }
 
                     update {
@@ -1346,10 +1419,14 @@ internal class Calls(
                 onGroupPeek(info)
             }
             if (activeCallLinkIsHost) {
-                val pending = peek.pendingUsers.orEmpty().map { uuid ->
-                    val aci = uuid.toString()
-                    PendingApproval(aci = aci, name = displayNameCache[aci] ?: "Signal user")
-                }
+                val nowMs = SystemClock.elapsedRealtime()
+                recentApprovalActions.entries.removeIf { nowMs - it.value > 4_000L }
+                val pending = peek.pendingUsers.orEmpty()
+                    .map { it.toString() }
+                    .filterNot { it.lowercase() in recentApprovalActions }
+                    .map { aci ->
+                        PendingApproval(aci = aci, name = displayNameCache[aci] ?: "Signal user")
+                    }
                 update { it.copy(pendingApprovals = pending) }
                 resolveMissingNamesAsync(pending.map { it.aci })
             }
@@ -1363,13 +1440,19 @@ internal class Calls(
             val tid = activeGroupThreadId
             val era = lastGroupEraId
             val wasAnnounced = announcedGroupJoin
+            val wasAlone = state.participants.isEmpty()
             activeGroupCall = null
             try { groupCall.dispose() } catch (_: Throwable) { }
             if (tid != 0L && wasAnnounced) {
-                runCatching { core.sendGroupCallUpdate(tid, era) }
+                sendGroupCallUpdateAsync(tid, era)
+            }
+            if (tid != 0L && wasAlone) {
+                val empty = GroupCallPeek(tid, 0, era)
+                groupPeekCache[tid] = empty
+                onGroupPeek(empty)
             }
             ended()
-            if (tid != 0L) peekGroupCall(tid)
+            if (tid != 0L) peekGroupCall(tid, delayMs = 1500L)
         }
     }
 
@@ -1398,6 +1481,10 @@ internal class Calls(
     override fun onStartCall(remote: Remote?, callId: CallId, isOutgoing: Boolean?, mediaType: CallManager.CallMediaType?) {
         val current = remote as? Peer ?: return
         executor.execute {
+            if (isMultiPartyBusy()) {
+                try { manager?.drop(callId) } catch (_: Throwable) { }
+                return@execute
+            }
             current.callId = callId
             peer = current
             callWakeLock.acquire(2 * 3600_000L)
@@ -1444,6 +1531,7 @@ internal class Calls(
         val current = remote as? Peer ?: return
         Log.i(TAG, "Call event ${event.name}")
         executor.execute {
+            if (isMultiPartyBusy() || peer == null || (current !== peer && current.callId != peer?.callId)) return@execute
             when (event) {
                 CallManager.CallEvent.LOCAL_RINGING -> {
                     update { CallState(CallPhase.Incoming, CallKind.Direct, current.threadId, name = current.name) }
@@ -1479,12 +1567,18 @@ internal class Calls(
     override fun onCallEnded(remote: Remote?, reason: CallManager.CallEndReason, summary: CallSummary) {
         Log.i(TAG, "Call ended: ${reason.name}")
         executor.execute {
-            if (remote is Peer && peer != null && remote !== peer && remote.callId != peer?.callId) return@execute
+            if (isMultiPartyBusy() || peer == null) return@execute
+            if (remote is Peer && remote !== peer && remote.callId != peer?.callId) return@execute
             ended()
         }
     }
 
     private fun ended() {
+        val lingeringGroupCall = activeGroupCall
+        activeGroupCall = null
+        if (lingeringGroupCall != null) {
+            disposeGroupCall(lingeringGroupCall)
+        }
         stopRinging()
         stopAudioMonitoring()
         Notifier.cancelCall(context)
@@ -1495,7 +1589,6 @@ internal class Calls(
         runCatching { audio.abandonAudioFocusRequest(audioFocusRequest) }
         if (callWakeLock.isHeld) callWakeLock.release()
         peer = null
-        activeGroupCall = null
         activeGroupThreadId = 0L
         activeGroupIdBytes = null
         shouldRingGroup = false
@@ -1505,6 +1598,7 @@ internal class Calls(
         pendingGroupRing = null
         activeCallLinkRoomId = null
         activeCallLinkIsHost = false
+        recentApprovalActions.clear()
         update { CallState() }
     }
 
@@ -1595,7 +1689,21 @@ internal class Calls(
         urgency: CallManager.CallMessageUrgency,
         expiration: Instant,
         recipients: MutableMap<UUID, ByteArray>,
-    ) = Unit
+    ) {
+        if (recipients.isEmpty()) return
+        val urgent = urgency == CallManager.CallMessageUrgency.HANDLE_IMMEDIATELY
+        val msgCopy = message.copyOf()
+        val acis = recipients.keys.map { it.toString() }
+        signalingExecutor.execute {
+            for (aci in acis) {
+                try {
+                    core.sendCallOpaque(aci, msgCopy, urgent)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Sending ad-hoc opaque call message failed: ${t.javaClass.simpleName}")
+                }
+            }
+        }
+    }
 
     override fun onSendHttpRequest(
         requestId: Long,
@@ -1637,12 +1745,13 @@ internal class Calls(
                                 manager?.cancelGroupRing(gidCopy, ringId, CallManager.RingCancelReason.Busy)
                             } catch (_: Throwable) { }
                         }
+                        peekGroupCall(info.threadId)
                         return@execute
                     }
                     pendingGroupRing = IncomingGroupRing(gidCopy, ringId, info.threadId, info.name)
                     update { CallState(CallPhase.Incoming, CallKind.Group, info.threadId, name = info.name) }
                     startRinging()
-                    Notifier.incomingCall(context, info.threadId, info.name)
+                    Notifier.incomingCall(context, info.threadId, info.name, isGroup = true)
                     peekGroupCall(info.threadId)
                 }
                 CallManager.RingUpdate.EXPIRED_REQUEST,

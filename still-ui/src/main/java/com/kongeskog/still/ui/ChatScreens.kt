@@ -270,38 +270,8 @@ fun ConversationScreen(
         if (onCall != null) BarAction(Icons.Phone, stringResource(R.string.call), onCall)
         BarAction(Icons.More, stringResource(R.string.details), onDetails)
     }) {
-        if (activeGroupCallCount > 0 && onJoinGroupCall != null) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .height(56.dp)
-                    .clickable(onClick = onJoinGroupCall)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Phone, null, Modifier.size(22.dp))
-                Spacer(Modifier.width(10.dp))
-                TextMMD(
-                    stringResource(R.string.group_call_active, activeGroupCallCount),
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    Modifier
-                        .border(2.dp, Color.Black, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TextMMD(stringResource(R.string.join), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
-                }
-            }
-            HorizontalDividerMMD(thickness = 2.dp)
-        }
-        val voiceBar = LocalVoicePlayerBar.current
+        val topBanner = LocalVoicePlayerBar.current
+        val showGroupCallBanner = activeGroupCallCount > 0 && onJoinGroupCall != null
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (messages.isEmpty()) {
                 Spacer(Modifier.fillMaxSize().then(tapToDismiss))
@@ -338,9 +308,48 @@ fun ConversationScreen(
                     }
                 }
             }
-            if (voiceBar != null) {
-                Box(Modifier.fillMaxWidth().align(Alignment.TopCenter)) {
-                    voiceBar()
+            if (topBanner != null || showGroupCallBanner) {
+                // Overlay active call, voice player, and group call join banners at the top of the
+                // message viewport so async peeks and playback/call transitions never shift messages.
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(Color.White)
+                        .pointerInput(Unit) { detectTapGestures {} },
+                ) {
+                    topBanner?.invoke()
+                    if (showGroupCallBanner) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(56.dp)
+                                .clickable(onClick = onJoinGroupCall!!)
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Phone, null, Modifier.size(22.dp))
+                            Spacer(Modifier.width(10.dp))
+                            TextMMD(
+                                stringResource(R.string.group_call_active, activeGroupCallCount),
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                Modifier
+                                    .border(2.dp, Color.Black, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TextMMD(stringResource(R.string.join), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        HorizontalDividerMMD(thickness = 2.dp)
+                    }
                 }
             }
         }
@@ -477,7 +486,7 @@ private fun Bubble(
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
                         .border(2.dp, Color.Black, RoundedCornerShape(8.dp))
-                        .clickable { onOpenCallLink(item.callLinkUrl) }
+                        .combinedClickable(onClick = { onOpenCallLink(item.callLinkUrl) }, onLongClick = openMessage)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
@@ -1083,7 +1092,7 @@ fun CallScreen(
                     }
                     TextMMD(
                         headerMeta,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1143,7 +1152,13 @@ fun CallScreen(
                 HorizontalDividerMMD(thickness = 1.dp)
             }
 
-            var confirmingRemove by remember(state.participants) { mutableStateOf<Long?>(null) }
+            var confirmingRemove by remember { mutableStateOf<Long?>(null) }
+            LaunchedEffect(state.participants) {
+                val target = confirmingRemove
+                if (target != null && state.participants.none { it.demuxId == target }) {
+                    confirmingRemove = null
+                }
+            }
             LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                 if (state.waitingForApproval) {
                     item(key = "waiting_approval") {
@@ -1218,7 +1233,7 @@ fun CallScreen(
                                 val confirming = confirmingRemove == p.demuxId
                                 Box(
                                     Modifier
-                                        .heightIn(min = 40.dp)
+                                        .heightIn(min = 48.dp)
                                         .then(
                                             if (confirming) Modifier.background(Color.Black, RoundedCornerShape(8.dp))
                                             else Modifier.border(1.dp, Color.Black, RoundedCornerShape(8.dp)),
@@ -1231,7 +1246,7 @@ fun CallScreen(
                                                 confirmingRemove = p.demuxId
                                             }
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     TextMMD(
@@ -1271,7 +1286,7 @@ fun CallScreen(
         } else {
             Spacer(Modifier.height(72.dp))
         }
-        TextMMD(state.status, style = MaterialTheme.typography.titleMedium)
+        TextMMD(state.status, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"))
         Spacer(Modifier.height(12.dp))
         TextMMD(
             state.name, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold,
@@ -1326,7 +1341,12 @@ fun ActiveCallBar(name: String, status: String, onReturn: () -> Unit) {
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.width(8.dp))
-            TextMMD(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1)
+            TextMMD(
+                status,
+                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+            )
         }
         HorizontalDividerMMD(thickness = 2.dp)
     }

@@ -1,10 +1,18 @@
 //! Local persistence for Signal Call Links (`call_link` table, schema v13).
 
+use std::fmt;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::Result;
+use crate::{Result, StoreError};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Returns true iff `root_key` is a valid Signal Call Link root key:
+/// either 16 bytes (V0) or 21 bytes (V1 with `(byte[16] & 0x7f) == 1`).
+pub fn is_valid_call_link_root_key(root_key: &[u8]) -> bool {
+    root_key.len() == 16 || (root_key.len() == 21 && (root_key[16] & 0x7f) == 1)
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct CallLinkRow {
     pub room_id: String,
     pub root_key: Vec<u8>,
@@ -13,6 +21,20 @@ pub struct CallLinkRow {
     pub require_approval: bool,
     pub revoked: bool,
     pub created_at: i64,
+}
+
+impl fmt::Debug for CallLinkRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallLinkRow")
+            .field("room_id", &self.room_id)
+            .field("root_key_len", &self.root_key.len())
+            .field("has_admin_passkey", &self.admin_passkey.is_some())
+            .field("name_len", &self.name.len())
+            .field("require_approval", &self.require_approval)
+            .field("revoked", &self.revoked)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 pub struct CallLinkDao<'a> {
@@ -25,9 +47,16 @@ impl<'a> CallLinkDao<'a> {
     }
 
     /// Inserts or replaces a call link record with full local/SFU metadata.
-    /// Preserves existing `adminPasskey` if `row.admin_passkey` is `None` and the link is active,
-    /// and always clears `adminPasskey` when `row.revoked` is `true`.
+    /// Never downgrades a V1 (21B) root key to V0 (16B), preserves existing `adminPasskey`
+    /// when active and `row.admin_passkey` is `None`, and never restores `adminPasskey`
+    /// onto an already-revoked link.
     pub fn upsert(&self, row: &CallLinkRow) -> Result<()> {
+        if !is_valid_call_link_root_key(&row.root_key) {
+            return Err(StoreError::InvalidData(format!(
+                "invalid call link root key length ({} bytes)",
+                row.root_key.len()
+            )));
+        }
         let admin = if row.revoked {
             None
         } else {
@@ -37,9 +66,12 @@ impl<'a> CallLinkDao<'a> {
             "INSERT INTO call_link (roomId, rootKey, adminPasskey, name, requireApproval, revoked, createdAt)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(roomId) DO UPDATE SET
-               rootKey = excluded.rootKey,
+               rootKey = CASE
+                 WHEN length(excluded.rootKey) >= length(call_link.rootKey) THEN excluded.rootKey
+                 ELSE call_link.rootKey
+               END,
                adminPasskey = CASE
-                 WHEN excluded.revoked = 1 THEN NULL
+                 WHEN call_link.revoked = 1 OR excluded.revoked = 1 THEN NULL
                  WHEN excluded.adminPasskey IS NOT NULL THEN excluded.adminPasskey
                  ELSE call_link.adminPasskey
                END,
@@ -60,7 +92,8 @@ impl<'a> CallLinkDao<'a> {
     }
 
     /// Merges a `CallLinkRecord` received from Signal's Storage Service or `SyncMessage.CallLinkUpdate`
-    /// without overwriting locally cached SFU metadata (`name`, `requireApproval`).
+    /// without overwriting locally cached SFU metadata (`name`, `requireApproval`) and without
+    /// resurrecting `adminPasskey` on a revoked link or downgrading V1 -> V0 root keys.
     pub fn upsert_from_sync(
         &self,
         room_id: &str,
@@ -69,6 +102,12 @@ impl<'a> CallLinkDao<'a> {
         revoked: bool,
         created_at: i64,
     ) -> Result<()> {
+        if !is_valid_call_link_root_key(root_key) {
+            return Err(StoreError::InvalidData(format!(
+                "invalid synced call link root key length ({} bytes)",
+                root_key.len()
+            )));
+        }
         let admin = if revoked {
             None
         } else {
@@ -83,7 +122,7 @@ impl<'a> CallLinkDao<'a> {
                  ELSE call_link.rootKey
                END,
                adminPasskey = CASE
-                 WHEN excluded.revoked = 1 THEN NULL
+                 WHEN call_link.revoked = 1 OR excluded.revoked = 1 THEN NULL
                  WHEN excluded.adminPasskey IS NOT NULL THEN excluded.adminPasskey
                  ELSE call_link.adminPasskey
                END,
@@ -106,7 +145,7 @@ impl<'a> CallLinkDao<'a> {
              SET name = ?2,
                  requireApproval = ?3,
                  revoked = MAX(revoked, ?4),
-                 adminPasskey = CASE WHEN ?4 = 1 THEN NULL ELSE adminPasskey END
+                 adminPasskey = CASE WHEN revoked = 1 OR ?4 = 1 THEN NULL ELSE adminPasskey END
              WHERE roomId = ?1",
             params![
                 room_id,
@@ -141,19 +180,6 @@ impl<'a> CallLinkDao<'a> {
                  FROM call_link
                  WHERE roomId = ?1",
                 [room_id],
-                map_row,
-            )
-            .optional()?)
-    }
-
-    pub fn get_by_root_key(&self, root_key: &[u8]) -> Result<Option<CallLinkRow>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT roomId, rootKey, adminPasskey, name, requireApproval, revoked, createdAt
-                 FROM call_link
-                 WHERE rootKey = ?1",
-                [root_key],
                 map_row,
             )
             .optional()?)

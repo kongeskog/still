@@ -153,7 +153,7 @@ object Icons {
     val Reply = lineIcon("Reply") { moveTo(10f, 6f); lineTo(4f, 12f); lineTo(10f, 18f); moveTo(4f, 12f); lineTo(14f, 12f); arcToRelative(6f, 6f, 0f, false, true, 6f, 6f) }
 }
 
-/** Optional fixed voice player bar rendered directly below every [Screen]'s top app bar. */
+/** Optional fixed top banner (active call or voice player) rendered directly below every [Screen]'s top app bar. */
 val LocalVoicePlayerBar = compositionLocalOf<(@Composable () -> Unit)?> { null }
 
 /** A white full-screen column under the Messages-style bar. */

@@ -912,7 +912,7 @@ impl<'a> ChatDao<'a> {
         Ok(self
             .conn
             .query_row(
-                "SELECT COALESCE(name, profileName, e164) FROM recipient WHERE aci = ?1",
+                "SELECT COALESCE(name, profileName, e164) FROM recipient WHERE aci = ?1 COLLATE NOCASE",
                 [aci],
                 |r| r.get(0),
             )

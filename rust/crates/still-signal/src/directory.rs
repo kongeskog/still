@@ -1,8 +1,8 @@
-//! Storage Service (read + CallLink delta write), Profile decryption/fetch, and Groups v2 ZK auth.
+//! Read-only Storage Service, Profile decryption/fetch, and Groups v2 ZK auth.
 //!
 //! Mirrors Kotlin `Names.kt` (`StorageServiceApi`, `ProfileCipher`, `GroupsV2Api`).
-//! Storage Service writes are strictly scoped to `CallLinkRecord` (type 7) delta operations
-//! that copy every other manifest identifier verbatim untouched.
+//! Storage Service access is strictly read-only so Still never mutates a live account's
+//! remote manifest.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,8 +31,8 @@ use zkgroup::profiles::{
 use crate::env::{STORAGE_HTTP_HOST, zk_group_server_public_params};
 use crate::proto::groups::{self as gp, Group};
 use crate::proto::signalservice::{
-    CallLinkRecord, ContactDetails, ManifestRecord, ReadOperation, StorageItem, StorageItems,
-    StorageManifest, StorageRecord, WriteOperation, manifest_record, storage_record,
+    ContactDetails, ManifestRecord, ReadOperation, StorageItem, StorageItems, StorageManifest,
+    StorageRecord,
 };
 use crate::transport::SignalTransport;
 use crate::{Result, SignalError};
@@ -41,6 +41,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const GCM_IV_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
+/// Maximum number of keys per `PUT /v1/storage/read` request (matches Signal `StorageServiceService`).
+const STORAGE_READ_MAX_ITEMS: usize = 1000;
 
 // --- Shared AES-256-GCM (12B IV + ciphertext + 16B tag) helper matching SignalStorageCipher & ProfileCipher ---
 
@@ -147,29 +149,6 @@ impl StorageKey {
         let plain = aes_256_gcm_decrypt_signal(&key, &item.value)?;
         Ok(StorageRecord::decode(plain.as_slice())?)
     }
-
-    pub fn encrypt_manifest(&self, manifest: &ManifestRecord) -> Result<StorageManifest> {
-        let key = self.derive_manifest_key(manifest.version);
-        let value = aes_256_gcm_encrypt_signal(&key, &manifest.encode_to_vec())?;
-        Ok(StorageManifest {
-            version: manifest.version,
-            value,
-        })
-    }
-
-    pub fn encrypt_item(
-        &self,
-        record_ikm: Option<&[u8]>,
-        raw_id: Vec<u8>,
-        record: &StorageRecord,
-    ) -> Result<StorageItem> {
-        let key = match record_ikm {
-            Some(ikm) if !ikm.is_empty() => Self::derive_item_key_from_record_ikm(ikm, &raw_id),
-            _ => self.derive_legacy_item_key(&raw_id),
-        };
-        let value = aes_256_gcm_encrypt_signal(&key, &record.encode_to_vec())?;
-        Ok(StorageItem { key: raw_id, value })
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,7 +223,8 @@ pub async fn read_storage_records(
     )
 }
 
-/// Reads and decrypts the requested storage record keys, returning each record with its raw storage ID.
+/// Reads and decrypts the requested storage record keys in batches of at most
+/// [`STORAGE_READ_MAX_ITEMS`], returning each record with its raw storage ID.
 pub async fn read_storage_records_with_keys(
     transport: &SignalTransport,
     auth_header: &str,
@@ -265,139 +245,31 @@ pub async fn read_storage_records_with_keys(
         HeaderValue::from_static("application/x-protobuf"),
     );
 
-    let op = ReadOperation { read_key: raw_keys };
-    let reply = transport
-        .https_request(
-            STORAGE_HTTP_HOST,
-            Method::PUT,
-            "/v1/storage/read",
-            headers,
-            Some(Bytes::from(op.encode_to_vec())),
-            Duration::from_secs(30),
-        )
-        .await?
-        .ensure_success("/v1/storage/read")?;
+    let mut out = Vec::with_capacity(raw_keys.len());
+    for chunk in raw_keys.chunks(STORAGE_READ_MAX_ITEMS) {
+        let op = ReadOperation {
+            read_key: chunk.to_vec(),
+        };
+        let reply = transport
+            .https_request(
+                STORAGE_HTTP_HOST,
+                Method::PUT,
+                "/v1/storage/read",
+                headers.clone(),
+                Some(Bytes::from(op.encode_to_vec())),
+                Duration::from_secs(30),
+            )
+            .await?
+            .ensure_success("/v1/storage/read")?;
 
-    let items = StorageItems::decode(reply.body)?;
-    let mut out = Vec::with_capacity(items.items.len());
-    for item in items.items {
-        if let Ok(rec) = storage_key.decrypt_item(record_ikm, &item) {
-            out.push((item.key, rec));
+        let items = StorageItems::decode(reply.body)?;
+        for item in items.items {
+            if let Ok(rec) = storage_key.decrypt_item(record_ikm, &item) {
+                out.push((item.key, rec));
+            }
         }
     }
     Ok(out)
-}
-
-/// Outcome of `PUT /v1/storage`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteStorageOutcome {
-    Ok,
-    /// HTTP 409: remote manifest version advanced; caller must re-fetch and retry.
-    Conflict,
-}
-
-/// Sends a Storage Service delta [`WriteOperation`] (`PUT /v1/storage?sendRemoteManifestOnConflict=false`).
-pub async fn write_storage_items(
-    transport: &SignalTransport,
-    auth_header: &str,
-    op: &WriteOperation,
-) -> Result<WriteStorageOutcome> {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        http::header::AUTHORIZATION,
-        HeaderValue::from_str(auth_header).map_err(|_| SignalError::Config("invalid auth"))?,
-    );
-    headers.insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-protobuf"),
-    );
-    let reply = transport
-        .https_request(
-            STORAGE_HTTP_HOST,
-            Method::PUT,
-            "/v1/storage?sendRemoteManifestOnConflict=false",
-            headers,
-            Some(Bytes::from(op.encode_to_vec())),
-            Duration::from_secs(30),
-        )
-        .await?;
-    if reply.status == http::StatusCode::CONFLICT {
-        return Ok(WriteStorageOutcome::Conflict);
-    }
-    reply.ensure_success("PUT /v1/storage")?;
-    Ok(WriteStorageOutcome::Ok)
-}
-
-/// Builds a safe, delta-only [`WriteOperation`] that inserts or replaces a single `CallLinkRecord`
-/// (Storage identifier type `7`) while preserving every other `ManifestRecord.Identifier` verbatim.
-///
-/// Signal's Storage Service requires rotating the 16-byte storage key on every mutation so the
-/// server cannot link edits across versions.
-pub fn build_call_link_write_operation(
-    current: &ManifestRecord,
-    self_device_id: u32,
-    storage_key: &StorageKey,
-    replaced_raw_key: Option<&[u8]>,
-    call_link: CallLinkRecord,
-) -> Result<(WriteOperation, u64)> {
-    // Signal invariant (CallLinkRecordProcessor.isInvalid): deleted records MUST NOT carry adminPasskey.
-    let sanitized = if call_link.deleted_at_timestamp_ms > 0 && !call_link.admin_passkey.is_empty()
-    {
-        CallLinkRecord {
-            root_key: call_link.root_key,
-            admin_passkey: Vec::new(),
-            deleted_at_timestamp_ms: call_link.deleted_at_timestamp_ms,
-        }
-    } else {
-        call_link
-    };
-
-    let mut new_raw_key = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut new_raw_key);
-    let new_raw_key_vec = new_raw_key.to_vec();
-
-    let next_version = current.version.saturating_add(1);
-    let mut next_identifiers = Vec::with_capacity(current.identifiers.len() + 1);
-    let mut delete_key = Vec::new();
-    for id in &current.identifiers {
-        if replaced_raw_key.is_some_and(|old| id.raw.as_slice() == old) {
-            delete_key.push(id.raw.clone());
-        } else {
-            next_identifiers.push(id.clone());
-        }
-    }
-    next_identifiers.push(manifest_record::Identifier {
-        raw: new_raw_key_vec.clone(),
-        r#type: manifest_record::identifier::Type::CallLink as i32,
-    });
-
-    let next_manifest = ManifestRecord {
-        version: next_version,
-        source_device: self_device_id,
-        identifiers: next_identifiers,
-        record_ikm: current.record_ikm.clone(),
-    };
-    let record_ikm =
-        (!next_manifest.record_ikm.is_empty()).then_some(next_manifest.record_ikm.as_slice());
-
-    let encrypted_item = storage_key.encrypt_item(
-        record_ikm,
-        new_raw_key_vec,
-        &StorageRecord {
-            record: Some(storage_record::Record::CallLink(sanitized)),
-        },
-    )?;
-    let encrypted_manifest = storage_key.encrypt_manifest(&next_manifest)?;
-
-    Ok((
-        WriteOperation {
-            manifest: Some(encrypted_manifest),
-            insert_item: vec![encrypted_item],
-            delete_key,
-            clear_all: false,
-        },
-        next_version,
-    ))
 }
 
 // --- Profiles ---
@@ -636,21 +508,45 @@ pub async fn fetch_daily_auth_credentials(
     let parsed: GroupCredentialsResponse = serde_json::from_slice(&reply.body)
         .map_err(|e| SignalError::Transport(format!("parse group credentials: {e}")))?;
     let mut group = HashMap::new();
-    for entry in parsed.credentials {
+    let mut group_failures = 0usize;
+    for entry in &parsed.credentials {
         let bytes = BASE64
             .decode(&entry.credential)
             .map_err(|_| SignalError::Crypto("invalid group credential base64"))?;
-        if let Ok(cred) = AuthCredentialWithPniResponse::new(&bytes) {
-            group.insert(entry.redemption_time, cred);
+        match AuthCredentialWithPniResponse::new(&bytes) {
+            Ok(cred) => {
+                group.insert(entry.redemption_time, cred);
+            }
+            Err(_) => group_failures += 1,
+        }
+    }
+    if group_failures > 0 {
+        log::warn!("Skipped {group_failures} invalid group auth credential(s)");
+        if group.is_empty() && !parsed.credentials.is_empty() {
+            return Err(SignalError::Crypto(
+                "all group auth credentials failed to decode",
+            ));
         }
     }
     let mut call_link = HashMap::new();
-    for entry in parsed.call_link_auth_credentials {
+    let mut call_link_failures = 0usize;
+    for entry in &parsed.call_link_auth_credentials {
         let bytes = BASE64
             .decode(&entry.credential)
             .map_err(|_| SignalError::Crypto("invalid call link credential base64"))?;
-        if let Ok(cred) = zkgroup::deserialize::<CallLinkAuthCredentialResponse>(&bytes) {
-            call_link.insert(entry.redemption_time, cred);
+        match zkgroup::deserialize::<CallLinkAuthCredentialResponse>(&bytes) {
+            Ok(cred) => {
+                call_link.insert(entry.redemption_time, cred);
+            }
+            Err(_) => call_link_failures += 1,
+        }
+    }
+    if call_link_failures > 0 {
+        log::warn!("Skipped {call_link_failures} invalid call link auth credential(s)");
+        if call_link.is_empty() && !parsed.call_link_auth_credentials.is_empty() {
+            return Err(SignalError::Crypto(
+                "all call link auth credentials failed to decode",
+            ));
         }
     }
     Ok(DailyAuthCredentials { group, call_link })
@@ -1397,82 +1293,6 @@ mod tests {
         assert_eq!(parsed.call_link_auth_credentials.len(), 1);
         assert_eq!(parsed.call_link_auth_credentials[0].redemption_time, start);
         assert_eq!(parsed.call_link_auth_credentials[0].credential, "BAUG");
-    }
-
-    #[test]
-    fn call_link_storage_delta_write_preserves_all_other_identifiers_verbatim() {
-        let storage_key = StorageKey::from_master_key([0x66u8; 32]);
-        let record_ikm = [0x99u8; 32];
-        let contact_id = manifest_record::Identifier {
-            raw: vec![1; 16],
-            r#type: manifest_record::identifier::Type::Contact as i32,
-        };
-        let unknown_future_id = manifest_record::Identifier {
-            raw: vec![9; 16],
-            r#type: 42, // Unknown future type must survive untouched!
-        };
-        let old_link_id = manifest_record::Identifier {
-            raw: vec![7; 16],
-            r#type: manifest_record::identifier::Type::CallLink as i32,
-        };
-        let current = ManifestRecord {
-            version: 10,
-            source_device: 1,
-            identifiers: vec![
-                contact_id.clone(),
-                unknown_future_id.clone(),
-                old_link_id.clone(),
-            ],
-            record_ikm: record_ikm.to_vec(),
-        };
-
-        // Insert/replace with revoked CallLinkRecord (verify adminPasskey is stripped when deleted).
-        let (op, next_ver) = build_call_link_write_operation(
-            &current,
-            2,
-            &storage_key,
-            Some(&old_link_id.raw),
-            CallLinkRecord {
-                root_key: vec![0xAA; 16],
-                admin_passkey: vec![0xBB; 32],
-                deleted_at_timestamp_ms: 1_700_000_000_000,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(next_ver, 11);
-        assert!(!op.clear_all);
-        assert_eq!(op.delete_key, vec![old_link_id.raw.clone()]);
-        assert_eq!(op.insert_item.len(), 1);
-
-        let decoded_manifest = storage_key
-            .decrypt_manifest(op.manifest.as_ref().unwrap())
-            .unwrap();
-        assert_eq!(decoded_manifest.version, 11);
-        assert_eq!(decoded_manifest.source_device, 2);
-        assert_eq!(decoded_manifest.record_ikm, record_ikm);
-        assert_eq!(decoded_manifest.identifiers.len(), 3);
-        assert_eq!(decoded_manifest.identifiers[0], contact_id);
-        assert_eq!(decoded_manifest.identifiers[1], unknown_future_id);
-        assert_eq!(
-            decoded_manifest.identifiers[2].r#type,
-            manifest_record::identifier::Type::CallLink as i32
-        );
-        assert_eq!(decoded_manifest.identifiers[2].raw, op.insert_item[0].key);
-        assert_ne!(decoded_manifest.identifiers[2].raw, old_link_id.raw);
-
-        let decoded_item = storage_key
-            .decrypt_item(Some(&record_ikm), &op.insert_item[0])
-            .unwrap();
-        let Some(storage_record::Record::CallLink(cl)) = decoded_item.record else {
-            panic!("expected call link record");
-        };
-        assert_eq!(cl.root_key, vec![0xAA; 16]);
-        assert!(
-            cl.admin_passkey.is_empty(),
-            "revoked CallLinkRecord must clear admin_passkey"
-        );
-        assert_eq!(cl.deleted_at_timestamp_ms, 1_700_000_000_000);
     }
 
     #[test]

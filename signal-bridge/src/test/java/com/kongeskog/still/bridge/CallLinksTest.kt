@@ -18,6 +18,8 @@ class CallLinksTest {
         assertEquals(v0Key, CallLinks.extractKeyString("sgnl://signal.link/call#key=$v0Key"))
         assertEquals(v1Key, CallLinks.extractKeyString("https://signal.link/call/#key=$v1Key"))
         assertEquals(v0Key, CallLinks.extractKeyString("https://signal.link/call/#key=$v0Key&foo=bar"))
+        assertEquals(v0Key, CallLinks.extractKeyString("https://signal.link/call/#foo=bar&key=$v0Key"))
+        assertEquals(v1Key, CallLinks.extractKeyString("sgnl://signal.link/call#v=1&key=$v1Key"))
         assertTrue(CallLinks.isCallLink("https://signal.link/call/#key=$v1Key"))
     }
 

@@ -1745,9 +1745,17 @@ impl StillEngine {
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<CallingHttpReply> {
-        let http_method: http::Method = method
-            .parse()
-            .map_err(|_| SignalError::Config("invalid SFU HTTP method"))?;
+        let http_method = match method.to_ascii_uppercase().as_str() {
+            "GET" => http::Method::GET,
+            "PUT" => http::Method::PUT,
+            "POST" => http::Method::POST,
+            "DELETE" => http::Method::DELETE,
+            _ => {
+                return Err(CoreError::Signal(SignalError::Config(
+                    "SFU HTTP method not allowed",
+                )));
+            }
+        };
         let transport = Arc::clone(&self.transport);
         let url = url.to_owned();
         let headers = headers.to_vec();
@@ -1772,6 +1780,24 @@ impl StillEngine {
     }
 
     pub fn group_call_member_ciphers(&self, thread_id: i64) -> Result<Vec<GroupCallMemberCipher>> {
+        let needs_fetch = self
+            .store
+            .with_conn(|conn| {
+                Ok(ChatDao::new(conn)
+                    .thread(thread_id)?
+                    .is_some_and(|t| t.group_revision < 0 && t.group_master_key.is_some()))
+            })
+            .unwrap_or(false);
+        if needs_fetch && let Some(sess) = self.running_session() {
+            self.runtime.block_on(async move {
+                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                    let _ = sess
+                        .directory
+                        .ensure_group_fetched(&auth_ws, thread_id)
+                        .await;
+                }
+            });
+        }
         group_call_member_ciphers(&self.store, thread_id)
     }
 
@@ -1892,44 +1918,32 @@ impl StillEngine {
             .with_conn(|conn| CallLinkDao::new(conn).get_by_room_id(room_id))?)
     }
 
-    /// Saves or updates a call link locally. When `sync_to_storage` is true, pushes a delta
-    /// `CallLinkRecord` write to Signal's Storage Service and notifies linked devices.
+    /// Saves or updates a call link locally. When `sync_to_storage` is true, notifies linked
+    /// devices via `SyncMessage.CallLinkUpdate` using the merged local row. Storage Service
+    /// remains strictly read-only so Still never mutates a live account's remote manifest.
     pub fn save_call_link(&self, row: CallLinkRow, sync_to_storage: bool) -> Result<()> {
-        self.store
-            .with_conn(|conn| CallLinkDao::new(conn).upsert(&row))?;
+        let merged = self.store.transaction(|conn| {
+            let dao = CallLinkDao::new(conn);
+            dao.upsert(&row)?;
+            dao.get_by_room_id(&row.room_id)
+        })?;
         self.events.on_data_changed();
 
-        if sync_to_storage && let Some(sess) = self.running_session() {
-            let root_key = row.root_key.clone();
-            let admin_passkey = row.admin_passkey.clone();
-            let deleted_at_ms = if row.revoked {
-                now_millis().max(1) as u64
-            } else {
-                0
-            };
+        if sync_to_storage
+            && let Some(merged) = merged
+            && !merged.revoked
+            && let Some(sess) = self.running_session()
+        {
+            let root_key = merged.root_key;
+            let admin_passkey = merged.admin_passkey;
             self.runtime.spawn(async move {
-                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                    match sess
-                        .directory
-                        .push_call_link_to_storage(
-                            &auth_ws,
-                            root_key.clone(),
-                            admin_passkey.clone(),
-                            deleted_at_ms,
-                        )
+                if let Some(auth_ws) = sess.receive_loop.active_connection().await
+                    && !sess
+                        .send_queue
+                        .send_call_link_update_sync(&auth_ws, root_key, admin_passkey)
                         .await
-                    {
-                        Ok(()) => {
-                            let _ = sess.send_queue.send_storage_manifest_sync(&auth_ws).await;
-                        }
-                        Err(e) => log::warn!("CallLink storage service sync failed: {e}"),
-                    }
-                    if deleted_at_ms == 0 {
-                        let _ = sess
-                            .send_queue
-                            .send_call_link_update_sync(&auth_ws, root_key, admin_passkey)
-                            .await;
-                    }
+                {
+                    log::warn!("CallLink update sync message was not delivered");
                 }
             });
         }
@@ -1951,35 +1965,12 @@ impl StillEngine {
         Ok(())
     }
 
-    /// Marks a call link revoked locally, clears its admin passkey, writes the deletion tombstone
-    /// (`deletedAtTimestampMs > 0`, empty `adminPasskey`) to Signal's Storage Service, and notifies
-    /// linked devices.
+    /// Marks a call link revoked locally and clears its admin passkey. Storage Service remains
+    /// strictly read-only; Signal's SFU already enforces revocation for all devices on read/join.
     pub fn revoke_call_link(&self, room_id: &str) -> Result<()> {
-        let root_key = self.store.transaction(|conn| {
-            let dao = CallLinkDao::new(conn);
-            let existing = dao.get_by_room_id(room_id)?;
-            dao.mark_revoked(room_id)?;
-            Ok(existing.map(|r| r.root_key))
-        })?;
+        self.store
+            .with_conn(|conn| CallLinkDao::new(conn).mark_revoked(room_id))?;
         self.events.on_data_changed();
-
-        if let (Some(root_key), Some(sess)) = (root_key, self.running_session()) {
-            let deleted_at_ms = now_millis().max(1) as u64;
-            self.runtime.spawn(async move {
-                if let Some(auth_ws) = sess.receive_loop.active_connection().await {
-                    match sess
-                        .directory
-                        .push_call_link_to_storage(&auth_ws, root_key, None, deleted_at_ms)
-                        .await
-                    {
-                        Ok(()) => {
-                            let _ = sess.send_queue.send_storage_manifest_sync(&auth_ws).await;
-                        }
-                        Err(e) => log::warn!("CallLink revoke storage service sync failed: {e}"),
-                    }
-                }
-            });
-        }
         Ok(())
     }
 

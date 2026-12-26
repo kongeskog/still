@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use futures::stream::{self, StreamExt as _};
 use libsignal_core::{Aci, DeviceId, ServiceId};
 use libsignal_net::chat::ChatConnection;
 use libsignal_net_chat::api::messages::{MismatchedDeviceError, SingleOutboundUnsealedMessage};
@@ -888,6 +889,7 @@ impl SendQueue {
         };
         let is_opaque = call_message.opaque.is_some();
         let urgent = call_message.offer.is_some()
+            || call_message.hangup.is_some()
             || call_message
                 .opaque
                 .as_ref()
@@ -917,7 +919,8 @@ impl SendQueue {
     }
 
     /// Fans out an opaque RingRTC group call signaling message (media keys, ring requests/cancels)
-    /// to group members (filtered by `override_acis` when non-empty).
+    /// to group members (or directly to `override_acis` when non-empty so recently joined members
+    /// known to the SFU are never dropped before a local group refresh).
     pub async fn send_call_message_to_group(
         &self,
         auth_ws: &ChatConnection,
@@ -927,34 +930,44 @@ impl SendQueue {
         urgent: bool,
         override_acis: &[String],
     ) -> bool {
-        let gid_b64 = BASE64.encode(group_id_bytes);
-        let members = match self.store.with_conn(|conn| {
-            let dao = ChatDao::new(conn);
-            let Some(thread) = dao.thread_by_group(&gid_b64)? else {
-                return Ok(Vec::new());
-            };
-            dao.member_acis(thread.id)
-        }) {
-            Ok(m) => m,
-            Err(_) => return false,
+        let self_str = self.self_aci.service_id_string();
+        let target_strings: Vec<String> = if !override_acis.is_empty() {
+            override_acis.to_vec()
+        } else {
+            let gid_b64 = BASE64.encode(group_id_bytes);
+            match self.store.with_conn(|conn| {
+                let dao = ChatDao::new(conn);
+                let Some(thread) = dao.thread_by_group(&gid_b64)? else {
+                    return Ok(Vec::new());
+                };
+                if thread.group_revision < 0 {
+                    return Ok(Vec::new());
+                }
+                dao.member_acis(thread.id)
+            }) {
+                Ok(m) => m,
+                Err(_) => return false,
+            }
         };
 
-        let self_str = self.self_aci.service_id_string();
-        let override_set: HashSet<String> = override_acis
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
         let mut seen = HashSet::new();
-        let recipients: Vec<Aci> = members
-            .into_iter()
-            .filter(|a| !a.eq_ignore_ascii_case(&self_str))
-            .filter(|a| override_set.is_empty() || override_set.contains(&a.to_ascii_lowercase()))
-            .filter(|a| seen.insert(a.to_ascii_lowercase()))
-            .filter_map(|a| parse_aci(Some(&a), None))
-            .collect();
+        let mut include_self = false;
+        let mut recipients = Vec::new();
+        for a in target_strings {
+            if !seen.insert(a.to_ascii_lowercase()) {
+                continue;
+            }
+            if a.eq_ignore_ascii_case(&self_str) {
+                include_self = !override_acis.is_empty();
+                continue;
+            }
+            if let Some(aci) = parse_aci(Some(&a), None) {
+                recipients.push(aci);
+            }
+        }
 
-        if recipients.is_empty() {
-            return true;
+        if recipients.is_empty() && !include_self {
+            return false;
         }
 
         let call_msg = CallMessage {
@@ -975,15 +988,34 @@ impl SendQueue {
         let now = now_millis() as u64;
         let online_only = !urgent;
         let mut sent = 0usize;
-        for aci in recipients {
-            if self
-                .send_to_recipient(auth_ws, unauth_ws, aci, now, &content, online_only, urgent)
-                .await
-                == SendAttempt::Sent
-            {
-                sent += 1;
-            }
+        if include_self
+            && self.send_sync_content(auth_ws, now, &content, urgent).await == SendAttempt::Sent
+        {
+            sent += 1;
         }
+        let results: Vec<SendAttempt> = stream::iter(recipients)
+            .map(|aci| {
+                let content_ref = &content;
+                async move {
+                    self.send_to_recipient(
+                        auth_ws,
+                        unauth_ws,
+                        aci,
+                        now,
+                        content_ref,
+                        online_only,
+                        urgent,
+                    )
+                    .await
+                }
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        sent += results
+            .into_iter()
+            .filter(|r| *r == SendAttempt::Sent)
+            .count();
         sent > 0
     }
 
@@ -1007,6 +1039,9 @@ impl SendQueue {
         let Ok(Some((thread, members))) = info else {
             return;
         };
+        if thread.group_revision < 0 {
+            return;
+        }
         let Some(master_key) = thread.group_master_key.clone() else {
             return;
         };
@@ -1015,7 +1050,7 @@ impl SendQueue {
             timestamp: Some(now),
             group_v2: Some(GroupContextV2 {
                 master_key: Some(master_key),
-                revision: Some(thread.group_revision.max(0) as u32),
+                revision: Some(thread.group_revision as u32),
                 group_change: None,
             }),
             group_call_update: Some(data_message::GroupCallUpdate { era_id }),
@@ -1026,37 +1061,25 @@ impl SendQueue {
             ..Default::default()
         };
         let self_str = self.self_aci.service_id_string();
-        for aci_str in members {
-            if aci_str.eq_ignore_ascii_case(&self_str) {
-                continue;
-            }
-            let Some(aci) = parse_aci(Some(&aci_str), None) else {
-                continue;
-            };
-            let _ = self
-                .send_to_recipient(auth_ws, unauth_ws, aci, now, &content, false, false)
-                .await;
-        }
+        let recipients: Vec<Aci> = members
+            .into_iter()
+            .filter(|a| !a.eq_ignore_ascii_case(&self_str))
+            .filter_map(|a| parse_aci(Some(&a), None))
+            .collect();
+        let _: Vec<SendAttempt> = stream::iter(recipients)
+            .map(|aci| {
+                let content_ref = &content;
+                async move {
+                    self.send_to_recipient(auth_ws, unauth_ws, aci, now, content_ref, false, false)
+                        .await
+                }
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
         let _ = self
             .send_sent_transcript_sync(auth_ws, None, dm, None)
             .await;
-    }
-
-    /// Sends `SyncMessage.FetchLatest(STORAGE_MANIFEST)` to notify linked devices of a Storage Service update.
-    pub async fn send_storage_manifest_sync(&self, auth_ws: &ChatConnection) -> bool {
-        let now = now_millis() as u64;
-        let sync = Content {
-            content: Some(content::Content::SyncMessage(SyncMessage {
-                content: Some(sync_message::Content::FetchLatest(
-                    sync_message::FetchLatest {
-                        r#type: Some(sync_message::fetch_latest::Type::StorageManifest as i32),
-                    },
-                )),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        self.send_sync_content(auth_ws, now, &sync, false).await == SendAttempt::Sent
     }
 
     /// Sends `SyncMessage.CallLinkUpdate` to notify linked devices immediately of a created/updated call link.

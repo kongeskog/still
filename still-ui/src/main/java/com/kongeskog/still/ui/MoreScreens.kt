@@ -201,17 +201,39 @@ fun TimerScreen(current: Int, format: (Int) -> String, onBack: () -> Unit, onPic
     }
 }
 
-/** One line of text to change, such as a group's name. */
+/** One line of text to change, such as a group's or call link's name. */
 @Composable
-fun RenameScreen(title: String, current: String, onBack: () -> Unit, onSave: (String) -> Unit) {
+fun RenameScreen(
+    title: String,
+    current: String,
+    onBack: () -> Unit,
+    maxLength: Int = 32,
+    busy: Boolean = false,
+    error: String? = null,
+    allowBlank: Boolean = false,
+    onSave: (String) -> Unit,
+) {
     var text by remember { mutableStateOf(current) }
     Screen(title, onBack) {
         TextFieldMMD(
-            value = text, onValueChange = { text = it.take(32) }, modifier = Modifier.fillMaxWidth().padding(16.dp),
+            value = text, onValueChange = { text = it.take(maxLength) }, modifier = Modifier.fillMaxWidth().padding(16.dp),
             textStyle = MaterialTheme.typography.bodyLarge, singleLine = true,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
         )
-        PrimaryButton(stringResource(R.string.save), Modifier.fillMaxWidth().padding(horizontal = 16.dp), enabled = text.isNotBlank() && text.trim() != current) { onSave(text.trim()) }
+        if (error != null) {
+            TextMMD(
+                error,
+                Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+        val trimmed = text.trim()
+        PrimaryButton(
+            if (busy) stringResource(R.string.working) else stringResource(R.string.save),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            enabled = !busy && (allowBlank || trimmed.isNotEmpty()) && trimmed != current.trim(),
+        ) { onSave(trimmed) }
     }
 }
 
@@ -428,6 +450,7 @@ data class CallLinkItem(
     val url: String,
     val requireApproval: Boolean,
     val isAdmin: Boolean,
+    val revoked: Boolean = false,
 )
 
 /** Lists saved/synced Signal Call Links, with actions to create a new link or paste an existing one. */
@@ -583,6 +606,14 @@ fun CallLinkDetailsScreen(
     var confirmingDelete by remember(link.roomId) { mutableStateOf(false) }
     val title = link.name.ifBlank { stringResource(R.string.signal_call) }
     Screen(title, onBack, label = stringResource(R.string.call_link)) {
+        if (link.revoked) {
+            TextMMD(
+                stringResource(R.string.link_revoked),
+                Modifier.padding(16.dp),
+                style = MaterialTheme.typography.bodyLarge,
+            )
+            return@Screen
+        }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             Column(
                 Modifier
@@ -639,7 +670,7 @@ fun CallLinkDetailsScreen(
                 DottedDivider()
             }
             if (link.isAdmin) {
-                NavRow(stringResource(R.string.call_name), title, onClick = onRename)
+                NavRow(stringResource(R.string.call_name), title, onClick = { if (!busy) onRename() })
                 SwitchRow(stringResource(R.string.require_approval), link.requireApproval) {
                     if (!busy) onRequireApprovalChange(it)
                 }

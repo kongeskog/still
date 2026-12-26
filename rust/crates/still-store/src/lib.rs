@@ -1024,23 +1024,39 @@ mod tests {
                 assert_eq!(threads[0].snippet.as_deref(), Some("Important history"));
 
                 // Exercise CallLinkDao CRUD.
+                let mut v1_key = vec![0x11; 21];
+                v1_key[16] = 1; // V1 version byte
+                let v0_key = vec![0x11; 16];
                 let links = CallLinkDao::new(c);
                 links.upsert(&CallLinkRow {
                     room_id: "room-a".into(),
-                    root_key: vec![0x11; 21],
+                    root_key: v1_key.clone(),
                     admin_passkey: Some(vec![0xAA; 16]),
                     name: "Sunday Standup".into(),
                     require_approval: true,
                     revoked: false,
                     created_at: 1000,
                 })?;
-                // Sync merge preserves cached name & requireApproval.
-                links.upsert_from_sync("room-a", &[0x11; 21], Some(&[0xAA; 16]), false, 900)?;
+                // Sync merge preserves cached name, requireApproval, and V1 key against V0 downgrade.
+                links.upsert_from_sync("room-a", &v0_key, Some(&[0xAA; 16]), false, 900)?;
                 let loaded = links.get_by_room_id("room-a")?.expect("saved call link");
+                assert_eq!(loaded.root_key, v1_key);
                 assert_eq!(loaded.name, "Sunday Standup");
                 assert!(loaded.require_approval);
                 assert_eq!(loaded.admin_passkey.as_deref(), Some([0xAA; 16].as_slice()));
                 assert_eq!(links.list_active()?.len(), 1);
+
+                // Malformed root keys (neither V0 16B nor V1 21B) are rejected.
+                assert!(
+                    links
+                        .upsert_from_sync("room-bad", &[0x22; 17], None, false, 1000)
+                        .is_err()
+                );
+                assert!(
+                    links
+                        .upsert_from_sync("room-bad", &[0x22; 25], None, false, 1000)
+                        .is_err()
+                );
 
                 // Revoking clears admin_passkey and hides from list_active.
                 links.mark_revoked("room-a")?;
@@ -1048,6 +1064,43 @@ mod tests {
                 let revoked = links.get_by_room_id("room-a")?.unwrap();
                 assert!(revoked.revoked);
                 assert!(revoked.admin_passkey.is_none());
+
+                // Stale sync / upsert MUST NEVER resurrect admin_passkey on a revoked link.
+                links.upsert_from_sync("room-a", &v1_key, Some(&[0xBB; 16]), false, 1100)?;
+                links.upsert(&CallLinkRow {
+                    room_id: "room-a".into(),
+                    root_key: v1_key.clone(),
+                    admin_passkey: Some(vec![0xCC; 16]),
+                    name: "Sunday Standup".into(),
+                    require_approval: true,
+                    revoked: false,
+                    created_at: 1100,
+                })?;
+                let still_revoked = links.get_by_room_id("room-a")?.unwrap();
+                assert!(still_revoked.revoked);
+                assert!(still_revoked.admin_passkey.is_none());
+
+                // Debug formatting must never leak secret key material or link names.
+                let dbg = format!("{still_revoked:?}");
+                assert!(!dbg.contains("Sunday Standup"));
+
+                // Case-insensitive ACI lookup in ChatDao::name_of.
+                assert_eq!(
+                    ChatDao::new(c)
+                        .name_of("22222222-2222-2222-2222-222222222222")?
+                        .as_deref(),
+                    Some("Preserved Contact")
+                );
+                assert_eq!(
+                    ChatDao::new(c)
+                        .name_of(
+                            "22222222-2222-2222-2222-222222222222"
+                                .to_uppercase()
+                                .as_str()
+                        )?
+                        .as_deref(),
+                    Some("Preserved Contact")
+                );
                 Ok(())
             })
             .unwrap();

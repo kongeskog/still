@@ -3,7 +3,7 @@
 //! Feeds RingRTC (`PeerConnection.IceServer`, `onSendHttpRequest`, `GroupCall`, and `CallLink*`)
 //! in Kotlin `Calls.kt`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -25,7 +25,9 @@ use crate::env::{SFU_HOST_SUFFIX, generic_server_public_params};
 use crate::transport::SignalTransport;
 use crate::{Result, SignalError};
 
-const MAX_SFU_REDIRECTS: usize = 10;
+const MAX_SFU_REDIRECTS: usize = 5;
+const SFU_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
+const SFU_HOP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SFU_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -100,6 +102,16 @@ pub fn validate_sfu_url(raw_url: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Validates that `root_key` is a valid Signal Call Link root key:
+/// either 16 bytes (V0) or 21 bytes (V1 with `(byte[16] & 0x7f) == 1`).
+pub fn validate_call_link_root_key(root_key: &[u8]) -> Result<()> {
+    let valid = root_key.len() == 16 || (root_key.len() == 21 && (root_key[16] & 0x7f) == 1);
+    if !valid {
+        return Err(SignalError::Crypto("invalid call link root key"));
+    }
+    Ok(())
+}
+
 /// Executes an HTTPS request on behalf of RingRTC (`CallManager.Observer.onSendHttpRequest`)
 /// over pinned BoringSSL TLS 1.3, allowing only `*.voip.signal.org` hosts and following
 /// `307 Temporary Redirect` hops while preserving method, headers, and body.
@@ -110,6 +122,12 @@ pub async fn send_sfu_http_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<CallingHttpReply> {
+    if !matches!(
+        method,
+        Method::GET | Method::PUT | Method::POST | Method::DELETE
+    ) {
+        return Err(SignalError::Config("SFU HTTP method not allowed"));
+    }
     let mut current_url = validate_sfu_url(url)?;
 
     let mut extra_headers = HeaderMap::new();
@@ -117,7 +135,19 @@ pub async fn send_sfu_http_request(
         let Ok(h_name) = HeaderName::from_bytes(name.as_bytes()) else {
             continue;
         };
-        if h_name == http::header::HOST || h_name == http::header::USER_AGENT {
+        if matches!(
+            h_name,
+            http::header::HOST
+                | http::header::USER_AGENT
+                | http::header::CONTENT_LENGTH
+                | http::header::TRANSFER_ENCODING
+                | http::header::CONNECTION
+                | http::header::TE
+                | http::header::TRAILER
+                | http::header::UPGRADE
+        ) || h_name.as_str().eq_ignore_ascii_case("keep-alive")
+            || h_name.as_str().eq_ignore_ascii_case("proxy-connection")
+        {
             continue;
         }
         if let Ok(h_val) = HeaderValue::from_str(value) {
@@ -125,7 +155,14 @@ pub async fn send_sfu_http_request(
         }
     }
 
+    let deadline = Instant::now() + SFU_TOTAL_TIMEOUT;
     for _ in 0..=MAX_SFU_REDIRECTS {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| SignalError::Transport("SFU HTTP request timed out".into()))?;
+        let hop_timeout = remaining.min(SFU_HOP_TIMEOUT);
+
         let host = current_url
             .host_str()
             .ok_or(SignalError::Config("SFU URL missing host"))?;
@@ -140,7 +177,7 @@ pub async fn send_sfu_http_request(
                 &path_and_query,
                 extra_headers.clone(),
                 body.map(Bytes::copy_from_slice),
-                Duration::from_secs(30),
+                hop_timeout,
                 MAX_SFU_RESPONSE_BYTES,
             )
             .await?;
@@ -239,6 +276,10 @@ pub fn present_create_call_link_credential(
     root_key: &[u8],
     self_aci: Aci,
 ) -> Result<Vec<u8>> {
+    validate_call_link_root_key(root_key)?;
+    if room_id.len() != 32 || derive_call_link_room_id(root_key)?.as_slice() != room_id {
+        return Err(SignalError::Crypto("call link room id mismatch"));
+    }
     let server_params = generic_server_public_params()?;
     let link_params = CallLinkSecretParams::derive_from_root_key(root_key);
     let presentation =
@@ -254,6 +295,7 @@ pub fn build_call_link_auth_presentation(
     root_key: &[u8],
     credential_response: &CallLinkAuthCredentialResponse,
 ) -> Result<Vec<u8>> {
+    validate_call_link_root_key(root_key)?;
     let server_params = generic_server_public_params()?;
     let link_params = CallLinkSecretParams::derive_from_root_key(root_key);
     let redemption_time = zkgroup::Timestamp::from_epoch_seconds(redemption_time_secs);
@@ -272,17 +314,16 @@ pub fn build_call_link_auth_presentation(
 }
 
 /// Derives serialized `CallLinkPublicParams` from a call link's root key (V0 16B or V1 21B).
-pub fn derive_call_link_public_params(root_key: &[u8]) -> Vec<u8> {
+pub fn derive_call_link_public_params(root_key: &[u8]) -> Result<Vec<u8>> {
+    validate_call_link_root_key(root_key)?;
     let link_params = CallLinkSecretParams::derive_from_root_key(root_key);
-    zkgroup::serialize(&link_params.get_public_params())
+    Ok(zkgroup::serialize(&link_params.get_public_params()))
 }
 
 /// Derives the 32-byte RingRTC room ID from a call link root key (matches RingRTC
 /// `CallLinkRootKey::derive_room_id`: `HKDF-SHA256(salt=None, ikm=root_key[..16], info=b"20230501-Signal-CallLinkRootKey-RoomId")`).
 pub fn derive_call_link_room_id(root_key: &[u8]) -> Result<[u8; 32]> {
-    if root_key.len() < CallLinkSecretParams::ROOT_KEY_MAX_BYTES_FOR_SHO {
-        return Err(SignalError::Crypto("call link root key too short"));
-    }
+    validate_call_link_root_key(root_key)?;
     let mut room_id = [0u8; 32];
     Hkdf::<Sha256>::new(
         None,
@@ -364,8 +405,33 @@ mod tests {
 
         // Public params derivation is deterministic and non-empty
         assert_eq!(
-            derive_call_link_public_params(&root_key),
+            derive_call_link_public_params(&root_key).unwrap(),
             zkgroup::serialize(&link_public)
         );
+    }
+
+    #[test]
+    fn call_link_root_key_validation_accepts_only_v0_and_v1() {
+        let v0 = [0x11u8; 16];
+        let mut v1 = [0x22u8; 21];
+        v1[16] = 1;
+        let mut v1_high_bit = [0x22u8; 21];
+        v1_high_bit[16] = 0x81; // (0x81 & 0x7f) == 1
+        let mut v1_bad_ver = [0x22u8; 21];
+        v1_bad_ver[16] = 2;
+
+        assert!(validate_call_link_root_key(&v0).is_ok());
+        assert!(validate_call_link_root_key(&v1).is_ok());
+        assert!(validate_call_link_root_key(&v1_high_bit).is_ok());
+        assert!(derive_call_link_room_id(&v0).is_ok());
+        assert!(derive_call_link_room_id(&v1).is_ok());
+
+        assert!(validate_call_link_root_key(&[]).is_err());
+        assert!(validate_call_link_root_key(&[0x11; 15]).is_err());
+        assert!(validate_call_link_root_key(&[0x11; 17]).is_err());
+        assert!(validate_call_link_root_key(&v1_bad_ver).is_err());
+        assert!(validate_call_link_root_key(&[0x11; 25]).is_err());
+        assert!(derive_call_link_public_params(&[0x11; 15]).is_err());
+        assert!(derive_call_link_room_id(&[0x11; 17]).is_err());
     }
 }
