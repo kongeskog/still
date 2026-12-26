@@ -106,8 +106,10 @@ import com.kongeskog.still.bridge.AttachmentKind
 import com.kongeskog.still.ui.AttachmentItem
 import com.kongeskog.still.ui.AttachmentMedia
 import com.kongeskog.still.ui.AttachmentType
+import com.kongeskog.still.ui.LocalVoicePlayerBar
 import com.kongeskog.still.ui.PhotoScreen
 import com.kongeskog.still.ui.RecordingUi
+import com.kongeskog.still.ui.VoicePlayerBar
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -135,7 +137,7 @@ private sealed interface Nav {
     data object Search : Nav
     data object Archived : Nav
     data object NewGroup : Nav
-    data class Photo(val path: String) : Nav
+    data class Photo(val path: String, val contentType: String, val name: String) : Nav
     data object Contacts : Nav
     data class Settings(val page: SettingsPage) : Nav
     data object Scan : Nav
@@ -160,6 +162,7 @@ class MainActivity : ComponentActivity() {
         takeIntent(intent)
         val client = SignalClient.get(this)
         AttachmentMedia.readBytes = client::readAttachmentBytes
+        AttachmentMedia.probeDurationMs = { path -> probeAudioDurationMs(path, client::readAttachmentBytes) }
         setContent {
             ThemeMMD {
                 CompositionLocalProvider(LocalIndication provides NoIndication) {
@@ -196,7 +199,7 @@ class MainActivity : ComponentActivity() {
     private val requestedCallLink = mutableStateOf<String?>(null)
     private var resumed = false
     private val recorder by lazy { VoiceRecorder(this) }
-    private val player = VoicePlayer()
+    private val player by lazy { VoicePlayer(this) }
     /** The conversation a picked photo or file is for; set just before the picker opens. */
     private var attachTo: Long? = null
     /** Optional navigation action (e.g. popping Details) run once a file is picked. */
@@ -341,12 +344,18 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        // Nothing records or plays once Still is out of sight.
+        // Nothing records or plays once Still is out of sight; voice playback remembers its
+        // position while releasing decrypted audio buffers from memory.
         if (recorder.since.value != null) recorder.cancel()
-        player.stop()
+        player.pauseAndRelease()
         resumed = false
         publishVisible()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        player.stop()
+        super.onDestroy()
     }
 
     /** Tells the client what is on screen, so it does not notify about it. */
@@ -393,6 +402,9 @@ class MainActivity : ComponentActivity() {
         val wantCall by requestedCall
         val wantAnswer by requestedAnswerCall
         LaunchedEffect(call.phase) {
+            if (call.phase != CallPhase.Idle) {
+                player.pause()
+            }
             if (call.phase == CallPhase.Idle || call.phase == CallPhase.Incoming) {
                 callMinimized = false
                 pickingAudio = false
@@ -411,6 +423,7 @@ class MainActivity : ComponentActivity() {
                 if (call.phase == CallPhase.Incoming) {
                     callMinimized = false
                     pickingAudio = false
+                    player.pause()
                     withMicrophone(client::acceptCall)
                 }
             }
@@ -498,7 +511,7 @@ class MainActivity : ComponentActivity() {
                     pendingApprovals = call.pendingApprovals.map { PendingApprovalUi(it.aci, it.name) },
                     waitingForApproval = call.phase == CallPhase.WaitingApproval,
                 ),
-                onAnswer = { withMicrophone(client::acceptCall) },
+                onAnswer = { player.pause(); withMicrophone(client::acceptCall) },
                 onEnd = client::endCall,
                 onMute = client::setCallMuted,
                 onAudio = {
@@ -513,6 +526,32 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        val voicePlayback = player.state.value
+        val activeVoice = voicePlayback.active
+        val voiceBar: (@Composable () -> Unit)? = if (call.phase == CallPhase.Idle && activeVoice != null) {
+            {
+                val activeProgress = voicePlayback.progress[activeVoice.attachmentId]
+                VoicePlayerBar(
+                    title = activeVoice.title,
+                    positionMs = activeProgress?.positionMs ?: 0,
+                    durationMs = activeProgress?.durationMs ?: AttachmentMedia.cachedDurationMs(activeVoice.path) ?: 0,
+                    playing = voicePlayback.playingId == activeVoice.attachmentId,
+                    speed = voicePlayback.speed,
+                    onTogglePlay = { player.toggleActive(lifecycleScope, client::readAttachmentBytes) },
+                    onSpeed = player::cycleSpeed,
+                    onDismiss = player::dismissBar,
+                    onOpen = {
+                        if ((top as? Nav.Chat)?.thread != activeVoice.threadId) {
+                            stack.clear()
+                            stack.addAll(listOf(Nav.Threads, Nav.Chat(activeVoice.threadId)))
+                        }
+                    },
+                )
+            }
+        } else {
+            null
+        }
+
         Column(Modifier.fillMaxSize()) {
             if (call.phase != CallPhase.Idle) {
                 ActiveCallBar(
@@ -522,11 +561,12 @@ class MainActivity : ComponentActivity() {
                 )
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
+            CompositionLocalProvider(LocalVoicePlayerBar provides voiceBar) {
         when (top) {
             Nav.Archived -> {
                 val archivedThreads by remember { client.threads(archived = true) }.collectAsState(lastArchived)
                 if (archivedThreads != null) lastArchived = archivedThreads
-                val list = archivedThreads ?: return
+                val list = archivedThreads ?: return@CompositionLocalProvider
                 val archivedItems = remember(list) {
                     list.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
                 }
@@ -538,7 +578,7 @@ class MainActivity : ComponentActivity() {
             Nav.NewGroup -> {
                 val contacts by remember { client.contacts() }.collectAsState(lastContacts)
                 if (contacts != null) lastContacts = contacts
-                val list = contacts ?: return
+                val list = contacts ?: return@CompositionLocalProvider
                 val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
                 var busy by remember { mutableStateOf(false) }
                 NewGroupScreen(contactItems, busy, onBack = pop) { name, members ->
@@ -599,10 +639,10 @@ class MainActivity : ComponentActivity() {
                 onBack = pop,
                 onDetails = { push(Nav.Details(top.thread)) },
                 onMessage = { push(Nav.Message(top.thread, it)) },
-                onPhoto = { push(Nav.Photo(it)) },
+                onPhoto = { path, contentType, name -> push(Nav.Photo(path, contentType, name)) },
                 onOpenCallLink = ::openCallLink,
             )
-            is Nav.Photo -> PhotoScreen(top.path, onBack = pop)
+            is Nav.Photo -> PhotoPage(client, top, onBack = pop)
             is Nav.Message -> MessagePage(
                 client, top, settings, onBack = pop,
                 onReply = { editing = null; reply = top.thread to top.message; pop() },
@@ -632,7 +672,7 @@ class MainActivity : ComponentActivity() {
             is Nav.AddMember -> {
                 val contacts by remember { client.contacts() }.collectAsState(lastContacts)
                 if (contacts != null) lastContacts = contacts
-                val list = contacts ?: return
+                val list = contacts ?: return@CompositionLocalProvider
                 val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
                 ContactsScreen(contactItems, onBack = pop, title = getString(R.string.app_add_member)) { id ->
                     client.addMember(top.thread, id)
@@ -679,7 +719,7 @@ class MainActivity : ComponentActivity() {
             Nav.Contacts -> {
                 val contacts by remember { client.contacts() }.collectAsState(lastContacts)
                 if (contacts != null) lastContacts = contacts
-                val list = contacts ?: return
+                val list = contacts ?: return@CompositionLocalProvider
                 val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
                 ContactsScreen(
                     contactItems,
@@ -1001,6 +1041,7 @@ class MainActivity : ComponentActivity() {
             }
         }
             }
+            }
         }
     }
 
@@ -1030,7 +1071,7 @@ class MainActivity : ComponentActivity() {
         inCall: Boolean = false,
         activeCallRoomId: String? = null,
         replyTo: Long?, onReplyDone: () -> Unit, editing: Long?, onEditDone: () -> Unit,
-        onBack: () -> Unit, onDetails: () -> Unit, onMessage: (Long) -> Unit, onPhoto: (String) -> Unit,
+        onBack: () -> Unit, onDetails: () -> Unit, onMessage: (Long) -> Unit, onPhoto: (String, String, String) -> Unit,
         onOpenCallLink: (String) -> Unit,
     ) {
         // Start from what was last shown for this conversation: single e-ink frame on the way in,
@@ -1124,15 +1165,21 @@ class MainActivity : ComponentActivity() {
             editing = editing?.let { target -> messages.firstOrNull { it.id == target } }?.body,
             onCancelEdit = onEditDone,
             onLoadEarlier = if (messages.size >= limit) { { limit += PAGE } } else null,
-            playing = player.playing.value,
+            voicePlayback = player.state.value,
+            onVoiceSpeed = player::cycleSpeed,
+            onVoiceSeek = player::seek,
             onAttachment = { attachmentId ->
-                val file = messages.firstNotNullOfOrNull { m -> m.attachments.firstOrNull { it.id == attachmentId } }
+                val owner = messages.firstOrNull { m -> m.attachments.any { it.id == attachmentId } }
+                val file = owner?.attachments?.firstOrNull { it.id == attachmentId }
                 val path = file?.path
                 when {
                     file == null -> Unit
                     path == null -> client.download(attachmentId)
-                    file.kind == AttachmentKind.Photo -> onPhoto(path)
-                    file.kind == AttachmentKind.Voice -> player.toggle(lifecycleScope, attachmentId, path, client::readAttachmentBytes)
+                    file.kind == AttachmentKind.Photo -> onPhoto(path, file.contentType, file.name)
+                    file.kind == AttachmentKind.Voice -> {
+                        val voiceTitle = if (owner.outgoing) current.title else (owner.sender ?: current.title)
+                        player.toggle(lifecycleScope, attachmentId, id, voiceTitle, path, client::readAttachmentBytes)
+                    }
                     else -> lifecycleScope.launch {
                         val ephemeral = path.endsWith(".stla")
                         val target = if (ephemeral) {
@@ -1147,12 +1194,14 @@ class MainActivity : ComponentActivity() {
             onAttach = { pickPhoto(id) },
             recording = recorder.since.value?.let { RecordingUi(elapsed(it)) },
             onRecord = {
+                player.pause()
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) recorder.start()
                 else microphone.launch(Manifest.permission.RECORD_AUDIO)
             },
             onRecordCancel = recorder::cancel,
             onCall = if (!current.isSelf && !inCall) {
                 {
+                    player.pause()
                     withMicrophone {
                         ConnectionService.start(this)
                         if (current.isGroup) client.startGroupCall(id, ringIfEmpty = true)
@@ -1162,7 +1211,7 @@ class MainActivity : ComponentActivity() {
             } else null,
             activeGroupCallCount = activeGroupCallCount,
             onJoinGroupCall = if (current.isGroup && !inCall && activeGroupCallCount > 0) {
-                { withMicrophone { client.joinGroupCall(id) } }
+                { player.pause(); withMicrophone { client.joinGroupCall(id) } }
             } else null,
             onOpenCallLink = onOpenCallLink,
             conversationKey = id,
@@ -1217,9 +1266,45 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun PhotoPage(client: SignalClient, nav: Nav.Photo, onBack: () -> Unit) {
+        var saving by remember(nav.path) { mutableStateOf(false) }
+        var saved by remember(nav.path) { mutableStateOf(false) }
+        var saveStatus by remember(nav.path) { mutableStateOf<String?>(null) }
+        PhotoScreen(
+            path = nav.path,
+            onBack = onBack,
+            saveStatus = saveStatus,
+            saved = saved,
+            onSave = {
+                if (saving || saved) return@PhotoScreen
+                saving = true
+                saveStatus = getString(R.string.app_saving)
+                lifecycleScope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        saveImageToGallery(
+                            context = this@MainActivity,
+                            path = nav.path,
+                            contentType = nav.contentType,
+                            fileName = nav.name,
+                            readBytes = client::readAttachmentBytes,
+                        )
+                    }
+                    saving = false
+                    saved = ok
+                    saveStatus = getString(if (ok) R.string.app_photo_saved else R.string.app_photo_save_failed)
+                }
+            },
+        )
+    }
+
+    @Composable
     private fun MessagePage(client: SignalClient, nav: Nav.Message, settings: Settings, onBack: () -> Unit, onReply: () -> Unit, onEdit: () -> Unit) {
         var loaded by remember(nav.message) { mutableStateOf(false) }
         var message by remember(nav.message) { mutableStateOf<com.kongeskog.still.bridge.ChatMessage?>(null) }
+        var downloading by remember(nav.message) { mutableStateOf(false) }
+        var saving by remember(nav.message) { mutableStateOf(false) }
+        var saved by remember(nav.message) { mutableStateOf(false) }
+        var saveStatus by remember(nav.message) { mutableStateOf<String?>(null) }
         LaunchedEffect(nav.message) {
             client.message(nav.message).collect {
                 message = it
@@ -1231,6 +1316,31 @@ class MainActivity : ComponentActivity() {
         if (current == null) {
             if (loaded) LaunchedEffect(Unit) { onBack() }
             return
+        }
+        val downloaded = remember(current.attachments) {
+            current.attachments.filter { it.path != null }
+        }
+        val pending = remember(current.attachments) {
+            current.attachments.filter { it.path == null }
+        }
+        LaunchedEffect(downloaded.size, pending.size) {
+            if (downloading && downloaded.isNotEmpty() && pending.isEmpty()) {
+                downloading = false
+                if (!saving && !saved) saveStatus = null
+            }
+        }
+        val allPhotos = downloaded.isNotEmpty() && downloaded.all { it.kind == AttachmentKind.Photo }
+        val singleVoice = downloaded.size == 1 && downloaded[0].kind == AttachmentKind.Voice
+        val saveLabel = when {
+            downloaded.isNotEmpty() && allPhotos ->
+                if (downloaded.size > 1) getString(com.kongeskog.still.ui.R.string.save_photos, downloaded.size)
+                else getString(com.kongeskog.still.ui.R.string.save_photo)
+            singleVoice -> getString(com.kongeskog.still.ui.R.string.save_voice_note)
+            downloaded.isNotEmpty() ->
+                if (downloaded.size > 1) getString(com.kongeskog.still.ui.R.string.save_files, downloaded.size)
+                else getString(com.kongeskog.still.ui.R.string.save_file)
+            pending.isNotEmpty() -> getString(com.kongeskog.still.ui.R.string.download)
+            else -> null
         }
         val status = when (current.status) {
             MessageStatus.Sending -> getString(R.string.app_sending)
@@ -1247,6 +1357,9 @@ class MainActivity : ComponentActivity() {
                 canEdit = current.outgoing && current.body.isNotEmpty() && current.attachments.isEmpty() && current.status != MessageStatus.Failed &&
                     System.currentTimeMillis() - current.sentAt < DateUtils.DAY_IN_MILLIS,
                 canCopy = current.body.isNotEmpty(),
+                saveLabel = saveLabel,
+                saveStatus = saveStatus,
+                saved = saved,
             ),
             onBack = onBack,
             onReact = { emoji -> client.react(current.id, emoji); onBack() },
@@ -1258,6 +1371,71 @@ class MainActivity : ComponentActivity() {
             },
             onDeleteForMe = { client.deleteForMe(current.id); onBack() },
             onDeleteForEveryone = { client.deleteForEveryone(current.id); onBack() },
+            onSaveAttachment = {
+                if (downloaded.isEmpty() && pending.isNotEmpty()) {
+                    if (downloading) return@MessageScreen
+                    downloading = true
+                    saveStatus = getString(R.string.app_downloading)
+                    pending.forEach { client.download(it.id) }
+                    return@MessageScreen
+                }
+                if (saving || saved || downloaded.isEmpty()) return@MessageScreen
+                saving = true
+                saveStatus = getString(R.string.app_saving)
+                val toSave = downloaded.toList()
+                val onlyPhotos = allPhotos
+                val isSingleVoice = singleVoice
+                lifecycleScope.launch {
+                    val savedCount = withContext(Dispatchers.IO) {
+                        var count = 0
+                        toSave.forEachIndexed { idx, att ->
+                            val path = att.path ?: return@forEachIndexed
+                            val suffix = if (toSave.size > 1) idx + 1 else null
+                            val ok = when (att.kind) {
+                                AttachmentKind.Photo -> saveImageToGallery(
+                                    context = this@MainActivity,
+                                    path = path,
+                                    contentType = att.contentType,
+                                    fileName = att.name,
+                                    readBytes = client::readAttachmentBytes,
+                                    indexSuffix = suffix,
+                                )
+                                AttachmentKind.Voice -> saveAttachmentToDownloads(
+                                    context = this@MainActivity,
+                                    path = path,
+                                    contentType = att.contentType,
+                                    fileName = att.name,
+                                    voiceNote = true,
+                                    readBytes = client::readAttachmentBytes,
+                                    indexSuffix = suffix,
+                                )
+                                AttachmentKind.File -> saveAttachmentToDownloads(
+                                    context = this@MainActivity,
+                                    path = path,
+                                    contentType = att.contentType,
+                                    fileName = att.name,
+                                    voiceNote = false,
+                                    readBytes = client::readAttachmentBytes,
+                                    indexSuffix = suffix,
+                                )
+                            }
+                            if (ok) count++
+                        }
+                        count
+                    }
+                    saving = false
+                    saved = savedCount == toSave.size && savedCount > 0
+                    saveStatus = when {
+                        savedCount == 0 && onlyPhotos -> getString(R.string.app_photo_save_failed)
+                        savedCount == 0 && isSingleVoice -> getString(R.string.app_voice_save_failed)
+                        savedCount == 0 -> getString(R.string.app_file_save_failed)
+                        onlyPhotos && savedCount == 1 && toSave.size == 1 -> getString(R.string.app_photo_saved)
+                        onlyPhotos -> getString(R.string.app_photos_saved, savedCount)
+                        savedCount == 1 && toSave.size == 1 -> getString(R.string.app_file_saved)
+                        else -> getString(R.string.app_files_saved, savedCount)
+                    }
+                }
+            },
         )
     }
 

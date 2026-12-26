@@ -71,7 +71,9 @@
     <string name="open">Öffnen</string>
     <string name="photo">Foto</string>
     <string name="pin">Anheften</string>
+    <string name="pause">Pause</string>
     <string name="play">Abspielen</string>
+    <string name="playback_speed">Wiedergabegeschwindigkeit</string>
     <string name="privacy">Privatsphäre</string>
     <string name="read_receipts">Lesebestätigungen</string>
     <string name="record_voice_note">Sprachnachricht aufnehmen</string>
@@ -85,7 +87,13 @@
     <string name="run_checks">Prüfungen starten</string>
     <string name="running">Läuft…</string>
     <string name="safety_number">Sicherheitsnummer</string>
+    <string name="download">Herunterladen</string>
     <string name="save">Speichern</string>
+    <string name="save_photo">Foto speichern</string>
+    <string name="save_photos">%1$d Fotos speichern</string>
+    <string name="save_voice_note">Sprachnachricht speichern</string>
+    <string name="save_file">Datei speichern</string>
+    <string name="save_files">%1$d Dateien speichern</string>
     <string name="scan_this_code_signal_on_this_phone_phot">Scanne diesen Code. Signal auf diesem Telefon? Fotografiere den Code mit einem anderen Telefon und scanne das Foto.</string>
     <string name="search">Suchen</string>
     <string name="search_messages">Nachrichten suchen</string>

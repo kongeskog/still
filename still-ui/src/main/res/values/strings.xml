@@ -71,7 +71,9 @@
     <string name="open">Open</string>
     <string name="photo">Photo</string>
     <string name="pin">Pin</string>
+    <string name="pause">Pause</string>
     <string name="play">Play</string>
+    <string name="playback_speed">Playback speed</string>
     <string name="privacy">Privacy</string>
     <string name="read_receipts">Read receipts</string>
     <string name="record_voice_note">Record voice note</string>
@@ -85,7 +87,13 @@
     <string name="run_checks">Run checks</string>
     <string name="running">Running…</string>
     <string name="safety_number">Safety number</string>
+    <string name="download">Download</string>
     <string name="save">Save</string>
+    <string name="save_photo">Save photo</string>
+    <string name="save_photos">Save %1$d photos</string>
+    <string name="save_voice_note">Save voice note</string>
+    <string name="save_file">Save file</string>
+    <string name="save_files">Save %1$d files</string>
     <string name="scan_this_code_signal_on_this_phone_phot">Scan this code. Signal on this phone? Photograph the code with another phone and scan that.</string>
     <string name="search">Search</string>
     <string name="search_messages">Search messages</string>

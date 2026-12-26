@@ -53,4 +53,13 @@
     <string name="app_group_call_subtitle">Group voice call</string>
     <string name="app_call_link_subtitle">Signal call link</string>
     <string name="app_call_name">Call name</string>
+    <string name="app_downloading">Downloading…</string>
+    <string name="app_saving">Saving…</string>
+    <string name="app_photo_saved">Saved to Pictures/Still</string>
+    <string name="app_photos_saved">%1$d saved to Pictures/Still</string>
+    <string name="app_photo_save_failed">Could not save photo</string>
+    <string name="app_file_saved">Saved to Download/Still</string>
+    <string name="app_files_saved">%1$d saved to Download/Still</string>
+    <string name="app_file_save_failed">Could not save file</string>
+    <string name="app_voice_save_failed">Could not save voice note</string>
 </resources>

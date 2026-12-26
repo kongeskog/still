@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +51,15 @@ private fun lineIcon(name: String, draw: PathBuilder.() -> Unit): ImageVector =
     ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
         .path(
             stroke = SolidColor(Color.Black), strokeLineWidth = 1.8f,
+            strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round, pathBuilder = draw,
+        )
+        .build()
+
+private fun filledIcon(name: String, draw: PathBuilder.() -> Unit): ImageVector =
+    ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
+        .path(
+            fill = SolidColor(Color.Black),
+            stroke = SolidColor(Color.Black), strokeLineWidth = 1.4f,
             strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round, pathBuilder = draw,
         )
         .build()
@@ -128,11 +138,23 @@ object Icons {
         moveTo(9f, 6f); arcToRelative(3f, 3f, 0f, true, true, 6f, 0f); lineTo(15f, 11f); arcToRelative(3f, 3f, 0f, true, true, -6f, 0f); close()
         moveTo(6f, 11f); arcToRelative(6f, 6f, 0f, false, false, 12f, 0f); moveTo(12f, 17f); lineTo(12f, 21f)
     }
-    val Play = lineIcon("Play") { moveTo(7f, 5f); lineTo(19f, 12f); lineTo(7f, 19f); close() }
+    val Play = filledIcon("Play") { moveTo(7f, 5f); lineTo(19f, 12f); lineTo(7f, 19f); close() }
+    val Pause = filledIcon("Pause") {
+        moveTo(6.5f, 5.5f); lineTo(10f, 5.5f); lineTo(10f, 18.5f); lineTo(6.5f, 18.5f); close()
+        moveTo(14f, 5.5f); lineTo(17.5f, 5.5f); lineTo(17.5f, 18.5f); lineTo(14f, 18.5f); close()
+    }
     val Stop = lineIcon("Stop") { moveTo(7f, 7f); lineTo(17f, 7f); lineTo(17f, 17f); lineTo(7f, 17f); close() }
+    val Download = lineIcon("Save") {
+        moveTo(12f, 4f); lineTo(12f, 15f)
+        moveTo(7f, 10f); lineTo(12f, 15f); lineTo(17f, 10f)
+        moveTo(5f, 19f); lineTo(19f, 19f)
+    }
     val File = lineIcon("File") { moveTo(6f, 3f); lineTo(14f, 3f); lineTo(18f, 7f); lineTo(18f, 21f); lineTo(6f, 21f); close(); moveTo(14f, 3f); lineTo(14f, 7f); lineTo(18f, 7f) }
     val Reply = lineIcon("Reply") { moveTo(10f, 6f); lineTo(4f, 12f); lineTo(10f, 18f); moveTo(4f, 12f); lineTo(14f, 12f); arcToRelative(6f, 6f, 0f, false, true, 6f, 6f) }
 }
+
+/** Optional fixed voice player bar rendered directly below every [Screen]'s top app bar. */
+val LocalVoicePlayerBar = compositionLocalOf<(@Composable () -> Unit)?> { null }
 
 /** A white full-screen column under the Messages-style bar. */
 @Composable
@@ -160,6 +182,7 @@ fun Screen(
             actions()
         }
         HorizontalDividerMMD()
+        LocalVoicePlayerBar.current?.invoke()
         content()
     }
 }
