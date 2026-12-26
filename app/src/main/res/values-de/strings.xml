@@ -53,4 +53,13 @@
     <string name="app_group_call_subtitle">Gruppen-Sprachanruf</string>
     <string name="app_call_link_subtitle">Signal-Anruflink</string>
     <string name="app_call_name">Anrufname</string>
+    <string name="app_downloading">Wird heruntergeladen…</string>
+    <string name="app_saving">Wird gespeichert…</string>
+    <string name="app_photo_saved">In Pictures/Still gespeichert</string>
+    <string name="app_photos_saved">%1$d in Pictures/Still gespeichert</string>
+    <string name="app_photo_save_failed">Foto konnte nicht gespeichert werden</string>
+    <string name="app_file_saved">In Download/Still gespeichert</string>
+    <string name="app_files_saved">%1$d in Download/Still gespeichert</string>
+    <string name="app_file_save_failed">Datei konnte nicht gespeichert werden</string>
+    <string name="app_voice_save_failed">Sprachnachricht konnte nicht gespeichert werden</string>
 </resources>
