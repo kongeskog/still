@@ -328,8 +328,8 @@ impl SendQueue {
 
         let sent_ts = dm.timestamp.unwrap_or_else(|| now_millis() as u64);
         let content = wrap_data_or_edit(dm.take_or_clone(), edit_of);
-        let outcome = self
-            .send_to_recipient(
+        let (outcome, sealed) = self
+            .send_to_recipient_sealed(
                 auth_ws, unauth_ws, target_aci, sent_ts, &content, false, true,
             )
             .await;
@@ -338,7 +338,13 @@ impl SendQueue {
             self.record_send_log(&target_aci.service_id_string(), sent_ts, &content, None);
             // Mirror to our own other devices (best-effort SentTranscript sync).
             let _ = self
-                .send_sent_transcript_sync(auth_ws, Some(target_aci), dm, edit_of)
+                .send_sent_transcript_sync(
+                    auth_ws,
+                    Some(target_aci),
+                    &[(target_aci, sealed)],
+                    dm,
+                    edit_of,
+                )
                 .await;
         }
         outcome
@@ -395,16 +401,16 @@ impl SendQueue {
 
         let sent_ts = dm.timestamp.unwrap_or_else(|| now_millis() as u64);
         let content = wrap_data_or_edit(dm.clone(), edit_of);
-        let mut sent_count = 0usize;
+        let mut delivered = Vec::with_capacity(recipients.len());
         let mut all_retryable = true;
 
         for aci in &recipients {
             match self
-                .send_to_recipient(auth_ws, unauth_ws, *aci, sent_ts, &content, false, true)
+                .send_to_recipient_sealed(auth_ws, unauth_ws, *aci, sent_ts, &content, false, true)
                 .await
             {
-                SendAttempt::Sent => {
-                    sent_count += 1;
+                (SendAttempt::Sent, sealed) => {
+                    delivered.push((*aci, sealed));
                     all_retryable = false;
                     self.record_send_log(
                         &aci.service_id_string(),
@@ -413,20 +419,21 @@ impl SendQueue {
                         group_id.as_deref(),
                     );
                 }
-                SendAttempt::RetryLater => {}
-                SendAttempt::Failed => {
+                (SendAttempt::RetryLater, _) => {}
+                (SendAttempt::Failed, _) => {
                     all_retryable = false;
                 }
             }
         }
 
         log::info!(
-            "Group message: {sent_count} of {} members reached",
+            "Group message: {} of {} members reached",
+            delivered.len(),
             recipients.len()
         );
-        if sent_count > 0 {
+        if !delivered.is_empty() {
             let _ = self
-                .send_sent_transcript_sync(auth_ws, None, dm, edit_of)
+                .send_sent_transcript_sync(auth_ws, None, &delivered, dm, edit_of)
                 .await;
             SendAttempt::Sent
         } else if all_retryable {
@@ -442,45 +449,31 @@ impl SendQueue {
         dm: DataMessage,
         edit_of: Option<u64>,
     ) -> SendAttempt {
-        self.send_sent_transcript_sync(auth_ws, Some(self.self_aci), dm, edit_of)
+        self.send_sent_transcript_sync(auth_ws, Some(self.self_aci), &[], dm, edit_of)
             .await
     }
 
+    /// Tells our other devices about a message sent here. `delivered` lists who got it and
+    /// whether by Sealed Sender: Signal Desktop accepts a reaction, poll vote, or receipt
+    /// for a message only from a recipient listed in `unidentified_status`.
     async fn send_sent_transcript_sync(
         &self,
         auth_ws: &ChatConnection,
         destination: Option<Aci>,
+        delivered: &[(Aci, bool)],
         dm: DataMessage,
         edit_of: Option<u64>,
     ) -> SendAttempt {
         let ts = dm.timestamp.unwrap_or_else(|| now_millis() as u64);
-        let exp_start = if dm.expire_timer.unwrap_or(0) > 0 {
-            Some(ts)
-        } else {
-            None
-        };
-        let (message, edit_message) = match edit_of {
-            Some(target_ts) => (
-                None,
-                Some(EditMessage {
-                    target_sent_timestamp: Some(target_ts),
-                    data_message: Some(dm),
-                }),
-            ),
-            None => (Some(dm), None),
-        };
-        let sent = sync_message::Sent {
-            destination_e164: destination
-                .filter(|a| *a == self.self_aci)
-                .and_then(|_| self.self_e164.clone()),
-            destination_service_id: destination.map(|a| a.service_id_string()),
-            destination_service_id_binary: destination.map(|a| a.service_id_binary()),
-            timestamp: Some(ts),
-            message,
-            expiration_start_timestamp: exp_start,
-            edit_message,
-            ..Default::default()
-        };
+        let sent = build_sent_transcript(
+            self.self_aci,
+            self.self_e164.as_deref(),
+            destination,
+            delivered,
+            dm,
+            edit_of,
+            ts,
+        );
         let content = Content {
             content: Some(content::Content::SyncMessage(SyncMessage {
                 content: Some(sync_message::Content::Sent(sent)),
@@ -1066,19 +1059,32 @@ impl SendQueue {
             .filter(|a| !a.eq_ignore_ascii_case(&self_str))
             .filter_map(|a| parse_aci(Some(&a), None))
             .collect();
-        let _: Vec<SendAttempt> = stream::iter(recipients)
+        let delivered: Vec<(Aci, bool)> = stream::iter(recipients)
             .map(|aci| {
                 let content_ref = &content;
                 async move {
-                    self.send_to_recipient(auth_ws, unauth_ws, aci, now, content_ref, false, false)
-                        .await
+                    let (outcome, sealed) = self
+                        .send_to_recipient_sealed(
+                            auth_ws,
+                            unauth_ws,
+                            aci,
+                            now,
+                            content_ref,
+                            false,
+                            false,
+                        )
+                        .await;
+                    (outcome == SendAttempt::Sent).then_some((aci, sealed))
                 }
             })
             .buffer_unordered(6)
-            .collect()
-            .await;
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         let _ = self
-            .send_sent_transcript_sync(auth_ws, None, dm, None)
+            .send_sent_transcript_sync(auth_ws, None, &delivered, dm, None)
             .await;
     }
 
@@ -1175,7 +1181,7 @@ impl SendQueue {
             return;
         };
         let pt = PlaintextContent::from(dem);
-        let res = self
+        let (res, _) = self
             .send_payload_to_recipient(
                 auth_ws,
                 unauth_ws,
@@ -1310,6 +1316,32 @@ impl SendQueue {
         online_only: bool,
         urgent: bool,
     ) -> SendAttempt {
+        self.send_to_recipient_sealed(
+            auth_ws,
+            unauth_ws,
+            target_aci,
+            timestamp_ms,
+            content,
+            online_only,
+            urgent,
+        )
+        .await
+        .0
+    }
+
+    /// Like [`Self::send_to_recipient`], and also reports whether the server accepted it via
+    /// Sealed Sender (`true`) or authenticated/unsealed (`false`).
+    #[allow(clippy::too_many_arguments)]
+    async fn send_to_recipient_sealed(
+        &self,
+        auth_ws: &ChatConnection,
+        unauth_ws: Option<&ChatConnection>,
+        target_aci: Aci,
+        timestamp_ms: u64,
+        content: &Content,
+        online_only: bool,
+        urgent: bool,
+    ) -> (SendAttempt, bool) {
         let padded = add_padding(&content.encode_to_vec());
         self.send_payload_to_recipient(
             auth_ws,
@@ -1333,7 +1365,7 @@ impl SendQueue {
         payload: &RecipientPayload<'_>,
         online_only: bool,
         urgent: bool,
-    ) -> SendAttempt {
+    ) -> (SendAttempt, bool) {
         let target_str = target_aci.service_id_string();
         let target_sid = ServiceId::Aci(target_aci);
 
@@ -1352,7 +1384,7 @@ impl SendQueue {
                 Ok(d) => d,
                 Err(e) => {
                     log::warn!("Send failed: session lookup error ({e})");
-                    return SendAttempt::Failed;
+                    return (SendAttempt::Failed, false);
                 }
             };
 
@@ -1370,27 +1402,28 @@ impl SendQueue {
                     Ok(established) => devices = established,
                     Err(SessionSetupError::UntrustedIdentity(key)) => {
                         self.remember_pending_identity(&target_str, &key);
-                        return SendAttempt::Failed;
+                        return (SendAttempt::Failed, false);
                     }
                     Err(SessionSetupError::RateLimited(d)) => {
                         self.record_rate_limit(d);
-                        return SendAttempt::RetryLater;
+                        return (SendAttempt::RetryLater, false);
                     }
-                    Err(SessionSetupError::Network) => return SendAttempt::RetryLater,
+                    Err(SessionSetupError::Network) => return (SendAttempt::RetryLater, false),
                     Err(SessionSetupError::NotFound) => {
                         log::warn!("Send failed: recipient has no prekeys on server (404)");
-                        return SendAttempt::Failed;
+                        return (SendAttempt::Failed, false);
                     }
                     Err(SessionSetupError::SessionMissing | SessionSetupError::Fatal) => {
-                        return SendAttempt::Failed;
+                        return (SendAttempt::Failed, false);
                     }
                 }
                 if devices.is_empty() {
                     log::warn!("Send failed: prekey fetch returned 0 usable devices");
-                    return SendAttempt::Failed;
+                    return (SendAttempt::Failed, false);
                 }
             }
 
+            let used_sealed = unauth_ws.is_some() && try_sealed.is_some();
             let outcome =
                 if let (Some(uconn), Some((access_key, cert))) = (unauth_ws, try_sealed.as_ref()) {
                     let sealed_batch = match payload {
@@ -1421,12 +1454,12 @@ impl SendQueue {
                         }
                         Err(SessionSetupError::UntrustedIdentity(key)) => {
                             self.remember_pending_identity(&target_str, &key);
-                            return SendAttempt::Failed;
+                            return (SendAttempt::Failed, false);
                         }
                         Err(SessionSetupError::SessionMissing) => continue,
                         Err(err) => {
                             log::warn!("Sealed encrypt failed: {}", setup_err_kind(&err));
-                            return SendAttempt::Failed;
+                            return (SendAttempt::Failed, false);
                         }
                     }
                 } else {
@@ -1451,18 +1484,18 @@ impl SendQueue {
                         }
                         Err(SessionSetupError::UntrustedIdentity(key)) => {
                             self.remember_pending_identity(&target_str, &key);
-                            return SendAttempt::Failed;
+                            return (SendAttempt::Failed, false);
                         }
                         Err(SessionSetupError::SessionMissing) => continue,
                         Err(err) => {
                             log::warn!("Unsealed encrypt failed: {}", setup_err_kind(&err));
-                            return SendAttempt::Failed;
+                            return (SendAttempt::Failed, false);
                         }
                     }
                 };
 
             match outcome {
-                SendApiOutcome::Accepted => return SendAttempt::Sent,
+                SendApiOutcome::Accepted => return (SendAttempt::Sent, used_sealed),
                 SendApiOutcome::SealedUnauthorized => {
                     // Retry unsealed over the authenticated socket.
                     log::info!("Sealed sender rejected (401); retrying unsealed");
@@ -1489,19 +1522,21 @@ impl SendQueue {
                         match err {
                             SessionSetupError::UntrustedIdentity(key) => {
                                 self.remember_pending_identity(&target_str, &key);
-                                return SendAttempt::Failed;
+                                return (SendAttempt::Failed, false);
                             }
                             SessionSetupError::RateLimited(d) => {
                                 self.record_rate_limit(d);
-                                return SendAttempt::RetryLater;
+                                return (SendAttempt::RetryLater, false);
                             }
-                            SessionSetupError::Network => return SendAttempt::RetryLater,
+                            SessionSetupError::Network => {
+                                return (SendAttempt::RetryLater, false);
+                            }
                             other => {
                                 log::warn!(
                                     "Device reconciliation failed: {}",
                                     setup_err_kind(&other)
                                 );
-                                return SendAttempt::Failed;
+                                return (SendAttempt::Failed, false);
                             }
                         }
                     }
@@ -1514,24 +1549,24 @@ impl SendQueue {
                         continue;
                     }
                     log::warn!("1:1 send deferred: authenticated socket disconnected");
-                    return SendAttempt::RetryLater;
+                    return (SendAttempt::RetryLater, false);
                 }
                 SendApiOutcome::RateLimited(d) => {
                     self.record_rate_limit(d);
-                    return SendAttempt::RetryLater;
+                    return (SendAttempt::RetryLater, false);
                 }
                 SendApiOutcome::RetryableNetwork(_) => {
                     log::warn!("1:1 send deferred: retryable network error");
-                    return SendAttempt::RetryLater;
+                    return (SendAttempt::RetryLater, false);
                 }
                 SendApiOutcome::NotFound => {
                     log::warn!("1:1 send failed: server returned 404 NotFound");
-                    return SendAttempt::Failed;
+                    return (SendAttempt::Failed, false);
                 }
             }
         }
         log::warn!("1:1 send failed: exceeded max device mismatch retries");
-        SendAttempt::Failed
+        (SendAttempt::Failed, false)
     }
 
     async fn send_sync_content(
@@ -2246,5 +2281,102 @@ fn wrap_data_or_edit(dm: DataMessage, edit_of: Option<u64>) -> Content {
             content: Some(content::Content::DataMessage(dm)),
             ..Default::default()
         },
+    }
+}
+
+fn build_sent_transcript(
+    self_aci: Aci,
+    self_e164: Option<&str>,
+    destination: Option<Aci>,
+    delivered: &[(Aci, bool)],
+    dm: DataMessage,
+    edit_of: Option<u64>,
+    ts: u64,
+) -> sync_message::Sent {
+    let exp_start = if dm.expire_timer.unwrap_or(0) > 0 {
+        Some(ts)
+    } else {
+        None
+    };
+    let (message, edit_message) = match edit_of {
+        Some(target_ts) => (
+            None,
+            Some(EditMessage {
+                target_sent_timestamp: Some(target_ts),
+                data_message: Some(dm),
+            }),
+        ),
+        None => (Some(dm), None),
+    };
+    sync_message::Sent {
+        destination_e164: destination
+            .filter(|a| *a == self_aci)
+            .and_then(|_| self_e164.map(ToOwned::to_owned)),
+        destination_service_id: destination.map(|a| a.service_id_string()),
+        destination_service_id_binary: destination.map(|a| a.service_id_binary()),
+        timestamp: Some(ts),
+        message,
+        expiration_start_timestamp: exp_start,
+        unidentified_status: delivered
+            .iter()
+            .map(
+                |&(aci, sealed)| sync_message::sent::UnidentifiedDeliveryStatus {
+                    destination_service_id: Some(aci.service_id_string()),
+                    destination_service_id_binary: Some(aci.service_id_binary()),
+                    unidentified: Some(sealed),
+                    ..Default::default()
+                },
+            )
+            .collect(),
+        edit_message,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sent_transcript_lists_delivered_recipients_and_sealed_status() {
+        let self_aci = Aci::from_uuid_bytes([0x11; 16]);
+        let alice = Aci::from_uuid_bytes([0x22; 16]);
+        let bob = Aci::from_uuid_bytes([0x33; 16]);
+        let dm = DataMessage {
+            body: Some("hello".into()),
+            timestamp: Some(12345),
+            ..Default::default()
+        };
+
+        let sent = build_sent_transcript(
+            self_aci,
+            Some("+15551234567"),
+            None,
+            &[(alice, true), (bob, false)],
+            dm,
+            None,
+            12345,
+        );
+
+        assert_eq!(sent.destination_e164, None);
+        assert_eq!(sent.unidentified_status.len(), 2);
+        assert_eq!(
+            sent.unidentified_status[0]
+                .destination_service_id
+                .as_deref(),
+            Some(alice.service_id_string().as_str())
+        );
+        assert_eq!(
+            sent.unidentified_status[0].destination_service_id_binary,
+            Some(alice.service_id_binary())
+        );
+        assert_eq!(sent.unidentified_status[0].unidentified, Some(true));
+        assert_eq!(
+            sent.unidentified_status[1]
+                .destination_service_id
+                .as_deref(),
+            Some(bob.service_id_string().as_str())
+        );
+        assert_eq!(sent.unidentified_status[1].unidentified, Some(false));
     }
 }
