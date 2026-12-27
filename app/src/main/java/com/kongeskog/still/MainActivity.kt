@@ -592,7 +592,7 @@ class MainActivity : ComponentActivity() {
                 if (archivedThreads != null) lastArchived = archivedThreads
                 val list = archivedThreads ?: return@CompositionLocalProvider
                 val archivedItems = remember(list) {
-                    list.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                    list.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread, it.pinned) }
                 }
                 ConversationListScreen(
                     archivedItems,
@@ -643,7 +643,7 @@ class MainActivity : ComponentActivity() {
 
                 if (homeTab == HomeTab.Messages) {
                     val threadItems = remember(threads) {
-                        threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                        threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread, it.pinned) }
                     }
                     ConversationListScreen(
                         archived = archived, onArchived = { push(Nav.Archived) },
