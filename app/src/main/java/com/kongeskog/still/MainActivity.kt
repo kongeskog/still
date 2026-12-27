@@ -64,6 +64,7 @@ import com.kongeskog.still.ui.CallLinkDetailsScreen
 import com.kongeskog.still.ui.CallLinkItem
 import com.kongeskog.still.ui.CallLinkLobbyScreen
 import com.kongeskog.still.ui.CallLinkLobbyUi
+import com.kongeskog.still.ui.CallLinksSearchScreen
 import com.kongeskog.still.ui.CallParticipantUi
 import com.kongeskog.still.ui.CallScreen
 import com.kongeskog.still.ui.CallTargetItem
@@ -73,7 +74,6 @@ import com.kongeskog.still.ui.CreateCallLinkScreen
 import com.kongeskog.still.ui.HomeBottomBar
 import com.kongeskog.still.ui.HomeTab
 import com.kongeskog.still.ui.NewCallScreen
-import com.kongeskog.still.ui.OpenCallLinkScreen
 import com.kongeskog.still.ui.PendingApprovalUi
 import com.kongeskog.still.ui.SendCallLinkPickerScreen
 import com.kongeskog.still.bridge.CallAudioKind
@@ -152,7 +152,7 @@ private sealed interface Nav {
     data object MakeMain : Nav
     data object NewCall : Nav
     data object CreateCallLink : Nav
-    data object OpenCallLink : Nav
+    data object SearchCalls : Nav
     data class CallLinkDetails(val roomId: String) : Nav
     data class RenameCallLink(val roomId: String) : Nav
     data class SendCallLink(val url: String) : Nav
@@ -683,10 +683,10 @@ class MainActivity : ComponentActivity() {
                         inCall = call.phase != CallPhase.Idle,
                         status = statusText,
                         onStatusClick = statusClick,
+                        onSearch = { push(Nav.SearchCalls) },
                         onSettings = { push(Nav.Settings(SettingsPage.Main)) },
                         onNewCall = { push(Nav.NewCall) },
                         onCreateLink = { push(Nav.CreateCallLink) },
-                        onOpenLink = { push(Nav.OpenCallLink) },
                         onSelectLink = { push(Nav.CallLinkDetails(it)) },
                         onJoinGroupCall = { tid ->
                             player.pause()
@@ -759,14 +759,23 @@ class MainActivity : ComponentActivity() {
             Nav.Search -> {
                 var results by remember { mutableStateOf(emptyList<SearchItem>()) }
                 var searchJob by remember { mutableStateOf<Job?>(null) }
+                val threadItems = remember(threads) {
+                    threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                }
                 SearchScreen(
-                    results, onBack = pop,
+                    threads = threadItems,
+                    results = results,
+                    onBack = pop,
                     onQuery = { query ->
                         searchJob?.cancel()
-                        searchJob = scope.launch {
-                            results = runCatching {
-                                client.search(query).map { SearchItem(it.messageId, it.threadId, it.title, it.body, shortTime(it.time)) }
-                            }.getOrDefault(emptyList())
+                        if (query.isBlank()) {
+                            results = emptyList()
+                        } else {
+                            searchJob = scope.launch {
+                                results = runCatching {
+                                    client.search(query).map { SearchItem(it.messageId, it.threadId, it.title, it.body, shortTime(it.time)) }
+                                }.getOrDefault(emptyList())
+                            }
                         }
                     },
                     onOpen = { push(Nav.Chat(it)) },
@@ -965,17 +974,24 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            Nav.OpenCallLink -> {
-                var error by remember { mutableStateOf<String?>(null) }
-                OpenCallLinkScreen(error, onBack = pop) { raw ->
-                    val normalized = CallLinks.findInText(raw) ?: raw.takeIf(CallLinks::isCallLink)
-                    if (normalized != null) {
-                        pop()
-                        openCallLink(normalized)
-                    } else {
-                        error = getString(com.kongeskog.still.ui.R.string.link_invalid)
+            Nav.SearchCalls -> {
+                val linkItems = remember(callLinks) {
+                    callLinks.map {
+                        CallLinkItem(
+                            roomId = it.roomId,
+                            name = it.name,
+                            url = it.url,
+                            requireApproval = it.requireApproval,
+                            isAdmin = it.isAdmin,
+                            revoked = it.revoked,
+                        )
                     }
                 }
+                CallLinksSearchScreen(
+                    links = linkItems,
+                    onBack = pop,
+                    onSelectLink = { push(Nav.CallLinkDetails(it)) },
+                )
             }
             is Nav.CallLinkDetails -> {
                 LaunchedEffect(top.roomId) { runCatching { client.refreshCallLink(top.roomId) } }

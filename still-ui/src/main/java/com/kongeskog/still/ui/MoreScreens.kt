@@ -38,8 +38,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mudita.mmd.components.divider.HorizontalDividerMMD
-import com.mudita.mmd.components.menus.DropdownMenuItemMMD
-import com.mudita.mmd.components.menus.DropdownMenuMMD
 import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
 import androidx.compose.foundation.lazy.LazyColumn
@@ -179,18 +177,54 @@ fun SafetyNumberScreen(name: String, digits: String?, onBack: () -> Unit) {
 data class SearchItem(val messageId: Long, val threadId: Long, val title: String, val body: String, val time: String)
 
 @Composable
-fun SearchScreen(results: List<SearchItem>, onBack: () -> Unit, onQuery: (String) -> Unit, onOpen: (Long) -> Unit) {
+fun SearchScreen(
+    threads: List<ThreadItem> = emptyList(),
+    results: List<SearchItem>,
+    onBack: () -> Unit,
+    onQuery: (String) -> Unit,
+    onOpen: (Long) -> Unit,
+) {
     var query by remember { mutableStateOf("") }
-    Screen(stringResource(R.string.search), onBack) {
-        TextFieldMMD(
-            value = query, onValueChange = { query = it; onQuery(it) }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-            textStyle = MaterialTheme.typography.bodyLarge, singleLine = true,
-            placeholder = { TextMMD(stringResource(R.string.search_messages), style = MaterialTheme.typography.bodyLarge) },
-        )
+    val q = query.trim()
+    val matchingThreads = remember(threads, q) {
+        if (q.isEmpty()) threads
+        else threads.filter {
+            it.title.contains(q, ignoreCase = true) || it.snippet.contains(q, ignoreCase = true)
+        }
+    }
+    SearchBarScreen(
+        query = query,
+        onQueryChange = {
+            query = it
+            onQuery(it)
+        },
+        placeholder = stringResource(R.string.search_messages),
+        onBack = onBack,
+    ) {
         LazyColumn(Modifier.fillMaxSize()) {
-            items(results.size, key = { results[it].messageId }) { i ->
-                val hit = results[i]
-                ListRow(hit.title, hit.body, onClick = { onOpen(hit.threadId) }) { TextMMD(hit.time, style = MaterialTheme.typography.bodySmall) }
+            if (q.isEmpty()) {
+                items(threads.size, key = { "t_${threads[it].id}" }) { i ->
+                    val t = threads[i]
+                    ListRow(t.title, t.snippet, onClick = { onOpen(t.id) }) {
+                        TextMMD(t.time, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            } else {
+                items(matchingThreads.size, key = { "t_${matchingThreads[it].id}" }) { i ->
+                    val t = matchingThreads[i]
+                    ListRow(t.title, t.snippet, onClick = { onOpen(t.id) }) {
+                        TextMMD(t.time, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                val filteredHits = results.filter { hit ->
+                    matchingThreads.none { it.id == hit.threadId && it.snippet == hit.body }
+                }
+                items(filteredHits.size, key = { "m_${filteredHits[it].messageId}" }) { i ->
+                    val hit = filteredHits[i]
+                    ListRow(hit.title, hit.body, onClick = { onOpen(hit.threadId) }) {
+                        TextMMD(hit.time, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             }
         }
     }
@@ -475,11 +509,50 @@ data class CallLinkItem(
     val revoked: Boolean = false,
 )
 
+@Composable
+private fun CallLinkRow(link: CallLinkItem, onClick: () -> Unit) {
+    val title = link.name.ifBlank { stringResource(R.string.signal_call) }
+    val approval = if (link.requireApproval) {
+        stringResource(R.string.approval_required)
+    } else {
+        stringResource(R.string.open_to_anyone)
+    }
+    val detail = if (link.isAdmin) approval else "$approval · ${stringResource(R.string.call_link_guest)}"
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(72.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Link, null, Modifier.size(22.dp))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            TextMMD(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            TextMMD(
+                detail,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Icon(Icons.Chevron, null, Modifier.size(24.dp))
+    }
+    DottedDivider()
+}
+
 /**
  * Top-level Calls tab mirroring Signal's Calls screen:
- * - Top bar shows Settings + primary Phone+ button to search contacts/groups and start a call.
- * - "Create a call link" is pinned at the top of the list, followed by "Open a call link",
- *   any live group calls, and saved/synced Signal Call Links.
+ * - Top bar shows Search, Settings, and primary Phone+ button to search contacts/groups and start a call.
+ * - "Create a call link" is pinned at the top of the list, followed by any live group calls
+ *   and saved/synced Signal Call Links.
  */
 @Composable
 fun CallsHomeScreen(
@@ -488,29 +561,17 @@ fun CallsHomeScreen(
     inCall: Boolean = false,
     status: String? = null,
     onStatusClick: (() -> Unit)? = null,
+    onSearch: () -> Unit,
     onSettings: () -> Unit,
     onNewCall: () -> Unit,
     onCreateLink: () -> Unit,
-    onOpenLink: () -> Unit,
     onSelectLink: (String) -> Unit,
     onJoinGroupCall: (Long) -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
     bottomBar: (@Composable () -> Unit)? = null,
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
     Screen(stringResource(R.string.calls), onBack = null, actions = {
-        Box {
-            BarAction(Icons.More, stringResource(R.string.more)) { menuOpen = true }
-            DropdownMenuMMD(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                DropdownMenuItemMMD(
-                    text = { TextMMD(stringResource(R.string.open_call_link), style = MaterialTheme.typography.bodyLarge) },
-                    onClick = {
-                        menuOpen = false
-                        onOpenLink()
-                    },
-                )
-            }
-        }
+        BarAction(Icons.Search, stringResource(R.string.search), onSearch)
         BarAction(Icons.Settings, stringResource(R.string.settings), onSettings)
         BarPrimary(Icons.PhonePlus, stringResource(R.string.new_call), onNewCall)
     }) {
@@ -605,41 +666,7 @@ fun CallsHomeScreen(
                 } else {
                     items(links.size, key = { links[it].roomId }) { i ->
                         val link = links[i]
-                        val title = link.name.ifBlank { stringResource(R.string.signal_call) }
-                        val approval = if (link.requireApproval) {
-                            stringResource(R.string.approval_required)
-                        } else {
-                            stringResource(R.string.open_to_anyone)
-                        }
-                        val detail = if (link.isAdmin) approval else "$approval · ${stringResource(R.string.call_link_guest)}"
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(72.dp)
-                                .clickable { onSelectLink(link.roomId) }
-                                .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Link, null, Modifier.size(22.dp))
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                TextMMD(
-                                    title,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                TextMMD(
-                                    detail,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Icon(Icons.Chevron, null, Modifier.size(24.dp))
-                        }
-                        DottedDivider()
+                        CallLinkRow(link) { onSelectLink(link.roomId) }
                     }
                 }
             }
@@ -658,6 +685,48 @@ fun CallsHomeScreen(
             }
         }
         bottomBar?.invoke()
+    }
+}
+
+/** Navbar-integrated live filter over saved Signal Call Links; shows all links by default. */
+@Composable
+fun CallLinksSearchScreen(
+    links: List<CallLinkItem>,
+    onBack: () -> Unit,
+    onSelectLink: (String) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val q = query.trim()
+    val fallbackTitle = stringResource(R.string.signal_call)
+    val shown = remember(links, q, fallbackTitle) {
+        if (q.isEmpty()) links
+        else links.filter { link ->
+            val title = link.name.ifBlank { fallbackTitle }
+            title.contains(q, ignoreCase = true) || link.url.contains(q, ignoreCase = true)
+        }
+    }
+    SearchBarScreen(
+        query = query,
+        onQueryChange = { query = it },
+        placeholder = stringResource(R.string.search_call_links),
+        onBack = onBack,
+    ) {
+        LazyColumn(Modifier.fillMaxSize()) {
+            if (links.isEmpty()) {
+                item(key = "empty") {
+                    TextMMD(
+                        stringResource(R.string.no_call_links_yet),
+                        Modifier.padding(16.dp),
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                }
+            } else {
+                items(shown.size, key = { shown[it].roomId }) { i ->
+                    val link = shown[i]
+                    CallLinkRow(link) { onSelectLink(link.roomId) }
+                }
+            }
+        }
     }
 }
 

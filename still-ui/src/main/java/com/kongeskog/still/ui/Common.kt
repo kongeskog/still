@@ -20,10 +20,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
@@ -41,6 +45,8 @@ import com.mudita.mmd.components.buttons.OutlinedButtonMMD
 import com.mudita.mmd.components.divider.HorizontalDividerMMD
 import com.mudita.mmd.components.switcher.SwitchMMD
 import com.mudita.mmd.components.text.TextMMD
+import com.mudita.mmd.components.text_field.TextFieldDefaultsMMD
+import com.mudita.mmd.components.text_field.TextFieldMMD
 
 /*
  * One design language for every screen, taken from Mudita's Messages app: a heavy rule under
@@ -248,6 +254,52 @@ fun Screen(
         }
         HorizontalDividerMMD()
         if (showVoiceBar) LocalVoicePlayerBar.current?.invoke()
+        content()
+    }
+}
+
+/** A white full-screen column whose 64dp top app bar hosts a live search input in place of the title. */
+@Composable
+fun SearchBarScreen(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    onBack: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    Column(Modifier.fillMaxSize().background(Color.White)) {
+        Row(
+            Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BarAction(Icons.Back, stringResource(R.string.back), onBack)
+            TextFieldMMD(
+                value = query,
+                onValueChange = onQueryChange,
+                modifier = Modifier.weight(1f).focusRequester(focusRequester),
+                textStyle = MaterialTheme.typography.bodyLarge,
+                singleLine = true,
+                placeholder = {
+                    TextMMD(
+                        placeholder,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                colors = TextFieldDefaultsMMD.colors(
+                    focusedIndicatorColor = Color.White,
+                    unfocusedIndicatorColor = Color.White,
+                ),
+            )
+            if (query.isNotEmpty()) {
+                BarAction(Icons.Close, stringResource(R.string.cancel)) { onQueryChange("") }
+            }
+        }
+        HorizontalDividerMMD()
+        LocalVoicePlayerBar.current?.invoke()
         content()
     }
 }

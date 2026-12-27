@@ -35,6 +35,7 @@ import com.kongeskog.still.ui.CallLinkItem
 import com.kongeskog.still.ui.CallLinkLobbyScreen
 import com.kongeskog.still.ui.CallLinkLobbyUi
 import com.kongeskog.still.ui.CallLinksScreen
+import com.kongeskog.still.ui.CallLinksSearchScreen
 import com.kongeskog.still.ui.CallTargetItem
 import com.kongeskog.still.ui.CallsHomeScreen
 import com.kongeskog.still.ui.HomeBottomBar
@@ -240,8 +241,16 @@ class DemoActivity : ComponentActivity() {
                             CallLinkItem("r2", "", "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt", requireApproval = false, isAdmin = false),
                         ),
                         activeGroupCalls = listOf(ActiveGroupCallItem(2L, "Book club", 3)),
-                        onSettings = {}, onNewCall = {}, onCreateLink = {}, onOpenLink = {}, onSelectLink = {},
+                        onSearch = {}, onSettings = {}, onNewCall = {}, onCreateLink = {}, onSelectLink = {},
                         bottomBar = { HomeBottomBar(HomeTab.Calls) {} },
+                    )
+                    "search-calls" -> CallLinksSearchScreen(
+                        links = listOf(
+                            CallLinkItem("r1", "Sunday Standup", "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt", requireApproval = true, isAdmin = true),
+                            CallLinkItem("r2", "", "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt", requireApproval = false, isAdmin = false),
+                        ),
+                        onBack = {},
+                        onSelectLink = {},
                     )
                     "new-call" -> NewCallScreen(
                         targets = listOf(
@@ -823,8 +832,13 @@ class DemoActivity : ComponentActivity() {
                     )
                     "safety" -> SafetyNumberScreen("Ada Lovelace", "123456789012345678901234567890123456789012345678901234567890".chunked(5).mapIndexed { i, _ -> "%05d".format((i * 7919 + 10007) % 100000) }.joinToString(""), {})
                     "search" -> SearchScreen(
-                        listOf(SearchItem(1, 1, "Ada Lovelace", "Are we still on for the walk tomorrow?", "9:12 AM"), SearchItem(2, 2, "Book club", "Walk first, then coffee", "Thursday")),
-                        {}, {}, {},
+                        threads = listOf(
+                            ThreadItem(1, "Ada Lovelace", "Are we still on for the walk tomorrow?", "9:12 AM", 2),
+                            ThreadItem(2, "Book club", "Grace: I'll bring coffee", "8:40 AM", 0),
+                            ThreadItem(3, "Note to Self", "Milk, eggs, stamps", "Thursday", 0),
+                        ),
+                        results = listOf(SearchItem(1, 1, "Ada Lovelace", "Are we still on for the walk tomorrow?", "9:12 AM"), SearchItem(2, 2, "Book club", "Walk first, then coffee", "Thursday")),
+                        onBack = {}, onQuery = {}, onOpen = {},
                     )
                     "checks" -> {
                         val lines = remember { mutableStateListOf<CheckLine>() }

@@ -190,4 +190,5 @@
     <string name="create_call_link_detail">Link für einen Sprachanruf teilen</string>
     <string name="no_calls_yet">Noch keine Anruflinks. Erstelle oben einen Link oder tippe auf den Anruf-Button.</string>
     <string name="group_label">Gruppe</string>
+    <string name="search_call_links">Anruflinks suchen</string>
 </resources>

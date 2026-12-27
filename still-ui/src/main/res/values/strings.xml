@@ -190,4 +190,5 @@
     <string name="create_call_link_detail">Share a link for a voice call</string>
     <string name="no_calls_yet">No call links yet. Create a link above or tap the call button to call a contact.</string>
     <string name="group_label">Group</string>
+    <string name="search_call_links">Search call links</string>
 </resources>
