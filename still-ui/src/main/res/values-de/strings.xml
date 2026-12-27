@@ -70,7 +70,7 @@
     <string name="number">Nummer</string>
     <string name="open">Öffnen</string>
     <string name="photo">Foto</string>
-    <string name="pin">Anheften</string>
+    <string name="pin">Fixieren</string>
     <string name="pause">Pause</string>
     <string name="play">Abspielen</string>
     <string name="playback_speed">Wiedergabegeschwindigkeit</string>
@@ -191,4 +191,10 @@
     <string name="no_calls_yet">Noch keine Anruflinks. Erstelle oben einen Link oder tippe auf den Anruf-Button.</string>
     <string name="group_label">Gruppe</string>
     <string name="search_call_links">Anruflinks suchen</string>
+    <string name="mark_read">Als gelesen markieren</string>
+    <string name="mark_unread">Als ungelesen markieren</string>
+    <string name="pin_chat">Fixieren</string>
+    <string name="unpin_chat">Lösen</string>
+    <string name="unarchive">Dearchivieren</string>
+    <string name="delete">Löschen</string>
 </resources>

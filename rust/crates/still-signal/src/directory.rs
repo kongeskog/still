@@ -1,8 +1,7 @@
 //! Read-only Storage Service, Profile decryption/fetch, and Groups v2 ZK auth.
 //!
 //! Mirrors Kotlin `Names.kt` (`StorageServiceApi`, `ProfileCipher`, `GroupsV2Api`).
-//! Storage Service access is strictly read-only so Still never mutates a live account's
-//! remote manifest.
+//! Reads the Storage Service; narrow byte-preserving writes live in [`crate::storage_pins`].
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
