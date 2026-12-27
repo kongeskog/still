@@ -265,7 +265,12 @@ pub async fn fetch_create_call_link_credential(
     let resp: CreateCallLinkCredentialResponse = zkgroup::deserialize(&resp_bytes)
         .map_err(|_| SignalError::Crypto("invalid create call link credential response"))?;
 
-    ctx.receive(resp, self_aci, &server_params)
+    let now = zkgroup::Timestamp::from_epoch_seconds(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    ctx.receive(resp, self_aci, &server_params, now)
         .map_err(|_| SignalError::Crypto("failed to verify create call link credential"))
 }
 
@@ -392,7 +397,7 @@ mod tests {
         let create_resp = ctx
             .get_request()
             .issue(aci, day, &server_secret, [0x88; 32]);
-        let create_cred = ctx.receive(create_resp, aci, &server_public).unwrap();
+        let create_cred = ctx.receive(create_resp, aci, &server_public, day).unwrap();
         let create_pres =
             create_cred.present(&room_id, aci, &server_public, &link_secret, [0x99; 32]);
         create_pres
