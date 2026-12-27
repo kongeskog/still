@@ -576,10 +576,31 @@ class SignalClient private constructor(private val context: Context) {
         calls?.readCallLinkBlocking(url) ?: CallLinkReadResult.Failed(-1)
     }
 
+    private val callLinkRefreshedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     suspend fun refreshCallLink(roomId: String): CallLinkReadResult = withContext(Dispatchers.IO) {
         val stored = runCatching { core().getCallLink(roomId) }.getOrNull() ?: return@withContext CallLinkReadResult.Invalid
         val rootKey = runCatching { CallLinkRootKey(stored.rootKey) }.getOrNull() ?: return@withContext CallLinkReadResult.Invalid
-        calls?.readCallLinkByRootKeyBlocking(rootKey) ?: CallLinkReadResult.Failed(-1)
+        callLinkRefreshedAt[roomId] = System.currentTimeMillis()
+        calls?.readCallLinkByRootKeyBlocking(rootKey, peek = true) ?: CallLinkReadResult.Failed(-1)
+    }
+
+    /**
+     * Best-effort background SFU check for active call links (throttled per link to once per 60s).
+     * Populates titles/approval restrictions on newly synced links and automatically prunes any
+     * link that was revoked on another device.
+     */
+    suspend fun refreshActiveCallLinks(roomIds: List<String>) = withContext(Dispatchers.IO) {
+        val c = calls ?: return@withContext
+        val now = System.currentTimeMillis()
+        for (roomId in roomIds) {
+            val prev = callLinkRefreshedAt[roomId] ?: 0L
+            if (now - prev < 60_000L) continue
+            val stored = runCatching { core().getCallLink(roomId) }.getOrNull() ?: continue
+            val rootKey = runCatching { CallLinkRootKey(stored.rootKey) }.getOrNull() ?: continue
+            callLinkRefreshedAt[roomId] = System.currentTimeMillis()
+            runCatching { c.readCallLinkByRootKeyBlocking(rootKey, peek = false) }
+        }
     }
 
     suspend fun createCallLink(name: String, requireApproval: Boolean): CallLinkCreateResult = withContext(Dispatchers.IO) {

@@ -198,6 +198,42 @@ impl<'a> CallLinkDao<'a> {
             .execute("DELETE FROM call_link WHERE roomId = ?1", [room_id])?;
         Ok(())
     }
+
+    /// Queues a call link creation/update (`deleted_at_ms == 0`) or revocation tombstone
+    /// (`deleted_at_ms > 0`) to be written to Signal's Storage Service. A pending deletion
+    /// is never overwritten by a stale upsert.
+    pub fn add_pending_sync(&self, room_id: &str, deleted_at_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pending_call_link (roomId, deletedAtMs) VALUES (?1, ?2)
+             ON CONFLICT(roomId) DO UPDATE SET
+               deletedAtMs = CASE
+                 WHEN pending_call_link.deletedAtMs > 0 THEN pending_call_link.deletedAtMs
+                 ELSE excluded.deletedAtMs
+               END",
+            params![room_id, deleted_at_ms.max(0)],
+        )?;
+        Ok(())
+    }
+
+    /// Returns queued `(roomId, deletedAtMs)` Storage Service sync entries.
+    pub fn pending_syncs(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT roomId, deletedAtMs FROM pending_call_link ORDER BY roomId")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Removes a queued call link sync entry unless its `deletedAtMs` state changed in the meantime.
+    pub fn remove_pending_sync(&self, room_id: &str, deleted_at_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_call_link WHERE roomId = ?1 AND deletedAtMs = ?2",
+            params![room_id, deleted_at_ms],
+        )?;
+        Ok(())
+    }
 }
 
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CallLinkRow> {

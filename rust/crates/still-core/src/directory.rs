@@ -35,7 +35,8 @@ use still_signal::proto::signalservice::{
     AttachmentPointer, StorageRecord, account_record, attachment_pointer, storage_record,
 };
 use still_signal::storage_pins::{
-    FlagChange, FlagTarget, PinChange, PinOutcome, PinTarget, SignalStorage, change_storage,
+    CallLinkChange, FlagChange, FlagTarget, PinChange, PinOutcome, PinTarget, SignalStorage,
+    change_storage,
 };
 use still_signal::transport::SignalTransport;
 use still_store::StillStore;
@@ -220,8 +221,9 @@ impl Directory {
         self.pins_retry_at_ms.store(0, Ordering::Relaxed);
     }
 
-    /// Writes pins and archived or unread marks changed on this device to the account and tells
-    /// the other devices. This is all that Still ever writes to the Storage Service.
+    /// Writes pending pins, conversation flags (archived, unread, blocked, muted), and call link
+    /// creations/deletions changed on this device to Signal's Storage Service, then announces the
+    /// manifest update to linked devices.
     async fn send_pending_changes(
         &self,
         send_queue: &SendQueue,
@@ -232,10 +234,11 @@ impl Directory {
         }
         let (pending, changes) = pending_pin_changes(&self.store)?;
         let (pending_flags, flags) = pending_flag_changes(&self.store)?;
-        if pending.is_empty() && pending_flags.is_empty() {
+        let (pending_links, call_links) = pending_call_link_changes(&self.store)?;
+        if pending.is_empty() && pending_flags.is_empty() && pending_links.is_empty() {
             return Ok(());
         }
-        if !changes.is_empty() || !flags.is_empty() {
+        if !changes.is_empty() || !flags.is_empty() || !call_links.is_empty() {
             let (master_key, device_id) = self.store.with_conn(|conn| {
                 let acct = AccountDao::new(conn);
                 Ok((acct.master_key()?, acct.device_id()?))
@@ -249,10 +252,17 @@ impl Directory {
                 transport: &self.transport,
                 auth_header: &auth,
             };
-            let outcome =
-                change_storage(&remote, &storage_key, device_id, &changes, &flags).await?;
+            let outcome = change_storage(
+                &remote,
+                &storage_key,
+                device_id,
+                &changes,
+                &flags,
+                &call_links,
+            )
+            .await?;
             if let PinOutcome::Written { previous, version } = outcome {
-                log::info!("Wrote pins and marks to storage service (v{version})");
+                log::info!("Wrote storage service changes (v{version})");
                 if !note_own_write(&self.store, previous, version)? {
                     // Another device wrote before us; read what it changed.
                     self.note_storage_changed();
@@ -268,6 +278,10 @@ impl Directory {
             }
             for (thread_id, flag, value) in pending_flags {
                 dao.remove_pending_flag(thread_id, flag, value)?;
+            }
+            let links = CallLinkDao::new(conn);
+            for (room_id, deleted_at_ms) in pending_links {
+                links.remove_pending_sync(&room_id, deleted_at_ms)?;
             }
             Ok(())
         })?;
@@ -1037,7 +1051,49 @@ fn pending_flag_changes(store: &StillStore) -> Result<(PendingFlags, Vec<FlagCha
                 target,
                 archived: (flag == Flag::Archived).then_some(value),
                 marked_unread: (flag == Flag::MarkedUnread).then_some(value),
+                blocked: (flag == Flag::Blocked).then_some(value),
+                muted: (flag == Flag::Muted).then_some(value),
             }));
+        }
+        Ok((pending, changes))
+    })?)
+}
+
+/// Call link creations/updates (`deleted_at_ms == 0`) or revocations (`> 0`) pending Storage sync.
+type PendingCallLinks = Vec<(String, i64)>;
+
+fn pending_call_link_changes(
+    store: &StillStore,
+) -> Result<(PendingCallLinks, Vec<CallLinkChange>)> {
+    Ok(store.with_conn(|conn| {
+        let dao = CallLinkDao::new(conn);
+        let pending = dao.pending_syncs()?;
+        let mut changes = Vec::with_capacity(pending.len());
+        for (room_id_b64, deleted_at_ms) in &pending {
+            let Some(row) = dao.get_by_room_id(room_id_b64)? else {
+                continue;
+            };
+            let Ok(room_id) = derive_call_link_room_id(&row.root_key) else {
+                continue;
+            };
+            if *deleted_at_ms > 0 || row.revoked {
+                let ts = if *deleted_at_ms > 0 {
+                    *deleted_at_ms as u64
+                } else {
+                    now_millis().max(1) as u64
+                };
+                changes.push(CallLinkChange::Delete {
+                    room_id,
+                    root_key: row.root_key,
+                    deleted_at_ms: ts,
+                });
+            } else {
+                changes.push(CallLinkChange::Upsert {
+                    room_id,
+                    root_key: row.root_key,
+                    admin_passkey: row.admin_passkey,
+                });
+            }
         }
         Ok((pending, changes))
     })?)
@@ -1066,6 +1122,8 @@ pub fn apply_storage_records(
 ) -> Result<(usize, usize)> {
     let mut contacts = 0usize;
     let mut groups = 0usize;
+
+    let now_ms = now_millis().max(0) as u64;
 
     store.transaction(|conn| {
         let dao = ChatDao::new(conn);
@@ -1097,10 +1155,12 @@ pub fn apply_storage_records(
                         dao.set_profile_name_if_missing(id, &profile)?;
                     }
 
+                    let muted = c.muted_until_timestamp > now_ms;
                     if let Some(thread) = dao.thread_by_recipient(id)? {
                         dao.set_blocked(thread.id, c.blocked)?;
                         dao.set_archived(thread.id, c.archived)?;
                         dao.set_marked_unread(thread.id, c.marked_unread)?;
+                        dao.set_muted(thread.id, muted)?;
                     } else if c.blocked {
                         dao.insert_thread(&ThreadRow {
                             id: 0,
@@ -1114,7 +1174,7 @@ pub fn apply_storage_records(
                             expire_timer: 0,
                             group_revision: -1,
                             can_edit: false,
-                            muted: false,
+                            muted,
                             pinned: false,
                             blocked: true,
                             archived: c.archived,
@@ -1127,10 +1187,12 @@ pub fn apply_storage_records(
                         continue;
                     };
                     let group_id = group_id_b64_from_master_key(master_key);
+                    let muted = g.muted_until_timestamp > now_ms;
                     if let Some(existing) = dao.thread_by_group(&group_id)? {
                         dao.set_blocked(existing.id, g.blocked)?;
                         dao.set_archived(existing.id, g.archived)?;
                         dao.set_marked_unread(existing.id, g.marked_unread)?;
+                        dao.set_muted(existing.id, muted)?;
                     } else {
                         dao.insert_thread(&ThreadRow {
                             id: 0,
@@ -1144,7 +1206,7 @@ pub fn apply_storage_records(
                             expire_timer: 0,
                             group_revision: -1,
                             can_edit: false,
-                            muted: false,
+                            muted,
                             pinned: false,
                             blocked: g.blocked,
                             archived: g.archived,
@@ -1599,17 +1661,23 @@ mod tests {
                 FlagChange {
                     target: contact.clone(),
                     archived: Some(false),
-                    marked_unread: None
+                    marked_unread: None,
+                    blocked: None,
+                    muted: None,
                 },
                 FlagChange {
                     target: contact,
                     archived: None,
-                    marked_unread: Some(false)
+                    marked_unread: Some(false),
+                    blocked: None,
+                    muted: None,
                 },
                 FlagChange {
                     target: FlagTarget::NoteToSelf,
                     archived: None,
-                    marked_unread: Some(false)
+                    marked_unread: Some(false),
+                    blocked: None,
+                    muted: None,
                 },
             ]
         );
@@ -1626,6 +1694,97 @@ mod tests {
             .unwrap();
         apply_storage_records(&store, &[contact_record(ada, true, false)], 8).unwrap();
         assert_eq!(state(ada_id), (true, 0, false));
+    }
+
+    #[test]
+    fn blocked_muted_and_call_links_queue_for_storage_sync() {
+        let (_db, store) = TempDb::open("flags-and-links");
+        let ada = Aci::from_uuid_bytes([7; 16]);
+        let muted_contact = StorageRecord {
+            record: Some(storage_record::Record::Contact(
+                still_signal::proto::signalservice::ContactRecord {
+                    aci_binary: ada.service_id_binary(),
+                    blocked: true,
+                    muted_until_timestamp: still_signal::storage_pins::MUTED_FOREVER_TIMESTAMP,
+                    ..Default::default()
+                },
+            )),
+        };
+        apply_storage_records(&store, &[muted_contact], 10).unwrap();
+        let tid = store
+            .with_conn(|c| ChatDao::new(c).thread_id_by_aci(&ada.service_id_string()))
+            .unwrap()
+            .unwrap();
+        let row = store
+            .with_conn(|c| ChatDao::new(c).thread(tid))
+            .unwrap()
+            .unwrap();
+        assert!(row.blocked && row.muted);
+
+        // Local unblock + unmute stays pending and wins over stale reads until cleared.
+        store
+            .transaction(|c| {
+                let dao = ChatDao::new(c);
+                dao.set_blocked(tid, false)?;
+                dao.add_pending_flag(tid, Flag::Blocked, false)?;
+                dao.set_muted(tid, false)?;
+                dao.add_pending_flag(tid, Flag::Muted, false)
+            })
+            .unwrap();
+        let (_, changes) = pending_flag_changes(&store).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().any(|c| c.blocked == Some(false)));
+        assert!(changes.iter().any(|c| c.muted == Some(false)));
+
+        // Call link pending sync: upsert queued, then overridden by deletion tombstone.
+        let rk = vec![0x42u8; 16];
+        let room_b64 = call_link_room_id_b64(&rk).unwrap();
+        let room_bytes = derive_call_link_room_id(&rk).unwrap();
+        store
+            .transaction(|c| {
+                let dao = CallLinkDao::new(c);
+                dao.upsert(&still_store::call_links::CallLinkRow {
+                    room_id: room_b64.clone(),
+                    root_key: rk.clone(),
+                    admin_passkey: Some(vec![0xAB; 32]),
+                    name: "Standup".into(),
+                    require_approval: true,
+                    revoked: false,
+                    created_at: 1000,
+                })?;
+                dao.add_pending_sync(&room_b64, 0)
+            })
+            .unwrap();
+        let (pending, link_changes) = pending_call_link_changes(&store).unwrap();
+        assert_eq!(pending, vec![(room_b64.clone(), 0)]);
+        assert_eq!(
+            link_changes,
+            vec![CallLinkChange::Upsert {
+                room_id: room_bytes,
+                root_key: rk.clone(),
+                admin_passkey: Some(vec![0xAB; 32]),
+            }]
+        );
+
+        store
+            .transaction(|c| {
+                let dao = CallLinkDao::new(c);
+                dao.mark_revoked(&room_b64)?;
+                dao.add_pending_sync(&room_b64, 99_000)?;
+                // A stale upsert must never downgrade a pending deletion.
+                dao.add_pending_sync(&room_b64, 0)
+            })
+            .unwrap();
+        let (pending, link_changes) = pending_call_link_changes(&store).unwrap();
+        assert_eq!(pending, vec![(room_b64, 99_000)]);
+        assert_eq!(
+            link_changes,
+            vec![CallLinkChange::Delete {
+                room_id: room_bytes,
+                root_key: rk,
+                deleted_at_ms: 99_000,
+            }]
+        );
     }
 
     #[test]

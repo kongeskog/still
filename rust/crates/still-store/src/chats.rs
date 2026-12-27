@@ -127,11 +127,25 @@ pub struct AttachmentRow {
     pub local_path: Option<String>,
 }
 
-/// A mark of a conversation that the Storage Service keeps for every device.
+/// A per-conversation flag that the Storage Service keeps for every device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flag {
     Archived = 0,
     MarkedUnread = 1,
+    Blocked = 2,
+    Muted = 3,
+}
+
+impl Flag {
+    fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Archived),
+            1 => Some(Self::MarkedUnread),
+            2 => Some(Self::Blocked),
+            3 => Some(Self::Muted),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -980,15 +994,17 @@ impl<'a> ChatDao<'a> {
             .prepare("SELECT threadId, flag, value FROM pending_flag ORDER BY threadId, flag")?;
         let rows = stmt
             .query_map([], |r| {
-                let flag = if r.get::<_, i32>(1)? == Flag::Archived as i32 {
-                    Flag::Archived
-                } else {
-                    Flag::MarkedUnread
-                };
-                Ok((r.get(0)?, flag, r.get::<_, i32>(2)? != 0))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i32>(1)?,
+                    r.get::<_, i32>(2)? != 0,
+                ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .filter_map(|(tid, raw, val)| Some((tid, Flag::from_i32(raw)?, val)))
+            .collect())
     }
 
     /// Forgets a pending mark, unless it was changed again in the meantime.
@@ -1006,6 +1022,8 @@ impl<'a> ChatDao<'a> {
             match flag {
                 Flag::Archived => self.set_archived(thread_id, value)?,
                 Flag::MarkedUnread => self.set_marked_unread(thread_id, value)?,
+                Flag::Blocked => self.set_blocked(thread_id, value)?,
+                Flag::Muted => self.set_muted(thread_id, value)?,
             }
         }
         Ok(())

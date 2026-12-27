@@ -691,7 +691,7 @@ internal class Calls(
         return readCallLinkByRootKeyBlocking(rootKey)
     }
 
-    fun readCallLinkByRootKeyBlocking(rootKey: CallLinkRootKey): CallLinkReadResult {
+    fun readCallLinkByRootKeyBlocking(rootKey: CallLinkRootKey, peek: Boolean = true): CallLinkReadResult {
         val engine = manager ?: return CallLinkReadResult.Failed(-1)
         val roomId = CallLinks.roomIdString(rootKey)
         val stored = runCatching { core.getCallLink(roomId) }.getOrNull()
@@ -740,24 +740,28 @@ internal class Calls(
             runCatching { core.updateCallLinkState(roomId, linkName, requireApproval, false) }
         }
 
-        // Best-effort peek for active participant count in lobby.
-        val peekFuture = CompletableFuture<CallManager.HttpResult<PeekInfo>>()
-        executor.execute {
-            try {
-                engine.peekCallLinkCall(sfu, auth, finalRootKey) { res -> peekFuture.complete(res) }
-            } catch (_: Throwable) {
-                peekFuture.complete(null)
+        // Best-effort peek for active participant count in lobby (skipped during background list prune).
+        val activeCount = if (peek) {
+            val peekFuture = CompletableFuture<CallManager.HttpResult<PeekInfo>>()
+            executor.execute {
+                try {
+                    engine.peekCallLinkCall(sfu, auth, finalRootKey) { res -> peekFuture.complete(res) }
+                } catch (_: Throwable) {
+                    peekFuture.complete(null)
+                }
             }
-        }
-        val activeCount = try {
-            val peekRes = peekFuture.get(8, TimeUnit.SECONDS)
-            if (peekRes != null && peekRes.isSuccess && peekRes.value != null) {
-                val p = peekRes.value!!
-                p.deviceCountExcludingPendingDevices.toInt().coerceAtLeast(p.joinedMembers.size)
-            } else {
+            try {
+                val peekRes = peekFuture.get(8, TimeUnit.SECONDS)
+                if (peekRes != null && peekRes.isSuccess && peekRes.value != null) {
+                    val p = peekRes.value!!
+                    p.deviceCountExcludingPendingDevices.toInt().coerceAtLeast(p.joinedMembers.size)
+                } else {
+                    0
+                }
+            } catch (_: Throwable) {
                 0
             }
-        } catch (_: Throwable) {
+        } else {
             0
         }
 

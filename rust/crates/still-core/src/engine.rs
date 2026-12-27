@@ -1342,9 +1342,13 @@ impl StillEngine {
     }
 
     pub fn set_muted(&self, thread_id: i64, muted: bool) -> Result<()> {
-        self.store
-            .with_conn(|c| ChatDao::new(c).set_muted(thread_id, muted))?;
+        self.store.transaction(|c| {
+            let dao = ChatDao::new(c);
+            dao.set_muted(thread_id, muted)?;
+            dao.add_pending_flag(thread_id, Flag::Muted, muted)
+        })?;
         self.events.on_data_changed();
+        self.sync_storage_soon();
         Ok(())
     }
 
@@ -1360,9 +1364,13 @@ impl StillEngine {
     }
 
     pub fn set_blocked(&self, thread_id: i64, blocked: bool) -> Result<()> {
-        self.store
-            .with_conn(|c| ChatDao::new(c).set_blocked(thread_id, blocked))?;
+        self.store.transaction(|c| {
+            let dao = ChatDao::new(c);
+            dao.set_blocked(thread_id, blocked)?;
+            dao.add_pending_flag(thread_id, Flag::Blocked, blocked)
+        })?;
         self.events.on_data_changed();
+        self.sync_storage_soon();
         Ok(())
     }
 
@@ -1993,39 +2001,47 @@ impl StillEngine {
             .with_conn(|conn| CallLinkDao::new(conn).get_by_room_id(room_id))?)
     }
 
-    /// Saves or updates a call link locally. When `sync_to_storage` is true, notifies linked
-    /// devices via `SyncMessage.CallLinkUpdate` using the merged local row. Storage Service
-    /// remains strictly read-only so Still never mutates a live account's remote manifest.
+    /// Saves or updates a call link locally. When `sync_to_storage` is true, queues a
+    /// `CallLinkRecord` write to Signal's Storage Service and sends `SyncMessage.CallLinkUpdate`
+    /// so linked devices see the new call link immediately and persistently.
     pub fn save_call_link(&self, row: CallLinkRow, sync_to_storage: bool) -> Result<()> {
         let merged = self.store.transaction(|conn| {
             let dao = CallLinkDao::new(conn);
             dao.upsert(&row)?;
-            dao.get_by_room_id(&row.room_id)
+            let merged = dao.get_by_room_id(&row.room_id)?;
+            if sync_to_storage && merged.as_ref().is_some_and(|m| !m.revoked) {
+                dao.add_pending_sync(&row.room_id, 0)?;
+            }
+            Ok(merged)
         })?;
         self.events.on_data_changed();
 
         if sync_to_storage
             && let Some(merged) = merged
             && !merged.revoked
-            && let Some(sess) = self.running_session()
         {
-            let root_key = merged.root_key;
-            let admin_passkey = merged.admin_passkey;
-            self.runtime.spawn(async move {
-                if let Some(auth_ws) = sess.receive_loop.active_connection().await
-                    && !sess
-                        .send_queue
-                        .send_call_link_update_sync(&auth_ws, root_key, admin_passkey)
-                        .await
-                {
-                    log::warn!("CallLink update sync message was not delivered");
-                }
-            });
+            self.sync_storage_soon();
+            if let Some(sess) = self.running_session() {
+                let root_key = merged.root_key;
+                let admin_passkey = merged.admin_passkey;
+                self.runtime.spawn(async move {
+                    if let Some(auth_ws) = sess.receive_loop.active_connection().await
+                        && !sess
+                            .send_queue
+                            .send_call_link_update_sync(&auth_ws, root_key, admin_passkey)
+                            .await
+                    {
+                        log::warn!("CallLink update sync message was not delivered");
+                    }
+                });
+            }
         }
         Ok(())
     }
 
     /// Updates locally cached SFU metadata (`name`, `require_approval`, `revoked`) for a call link.
+    /// If the link just transitioned to revoked on the SFU, also queues a Storage Service tombstone
+    /// so stale remote records are healed for linked devices.
     pub fn update_call_link_state(
         &self,
         room_id: &str,
@@ -2033,19 +2049,38 @@ impl StillEngine {
         require_approval: bool,
         revoked: bool,
     ) -> Result<()> {
-        self.store.with_conn(|conn| {
-            CallLinkDao::new(conn).update_state(room_id, name, require_approval, revoked)
+        let newly_revoked = self.store.transaction(|conn| {
+            let dao = CallLinkDao::new(conn);
+            let was_revoked = dao
+                .get_by_room_id(room_id)?
+                .is_some_and(|existing| existing.revoked);
+            dao.update_state(room_id, name, require_approval, revoked)?;
+            if revoked && !was_revoked {
+                dao.add_pending_sync(room_id, now_millis().max(1))?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         })?;
         self.events.on_data_changed();
+        if newly_revoked {
+            self.sync_storage_soon();
+        }
         Ok(())
     }
 
-    /// Marks a call link revoked locally and clears its admin passkey. Storage Service remains
-    /// strictly read-only; Signal's SFU already enforces revocation for all devices on read/join.
+    /// Marks a call link revoked locally, clears its admin passkey, and queues a deletion tombstone
+    /// (`CallLinkRecord { deletedAtTimestampMs }`) to Signal's Storage Service so Desktop and
+    /// linked devices drop it immediately.
     pub fn revoke_call_link(&self, room_id: &str) -> Result<()> {
-        self.store
-            .with_conn(|conn| CallLinkDao::new(conn).mark_revoked(room_id))?;
+        let deleted_at_ms = now_millis().max(1);
+        self.store.transaction(|conn| {
+            let dao = CallLinkDao::new(conn);
+            dao.mark_revoked(room_id)?;
+            dao.add_pending_sync(room_id, deleted_at_ms)
+        })?;
         self.events.on_data_changed();
+        self.sync_storage_soon();
         Ok(())
     }
 

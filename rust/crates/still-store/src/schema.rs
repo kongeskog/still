@@ -205,9 +205,9 @@ CREATE TABLE IF NOT EXISTS `call_link` (
 );
 "#;
 
-/// Tables added after v12: conversations marked unread, and pins, archived and unread marks
-/// changed here that the account does not know yet. Creating them needs no version change, so
-/// an older Still can still open the database.
+/// Tables added after v12: conversations marked unread, and pins, flags, and call link
+/// changes made here that the account does not know yet. Creating them needs no version
+/// change, so an older Still can still open the database.
 const CREATE_ADDED_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS `pending_pin` (
     `threadId` INTEGER PRIMARY KEY NOT NULL,
@@ -223,6 +223,11 @@ CREATE TABLE IF NOT EXISTS `pending_flag` (
     `flag` INTEGER NOT NULL,
     `value` INTEGER NOT NULL,
     PRIMARY KEY(`threadId`, `flag`)
+);
+
+CREATE TABLE IF NOT EXISTS `pending_call_link` (
+    `roomId` TEXT PRIMARY KEY NOT NULL,
+    `deletedAtMs` INTEGER NOT NULL
 );
 "#;
 

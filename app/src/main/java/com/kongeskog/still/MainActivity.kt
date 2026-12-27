@@ -664,6 +664,12 @@ class MainActivity : ComponentActivity() {
                     )
                 } else {
                     LaunchedEffect(Unit) { client.refreshCallLinksFromStorage() }
+                    val activeLinkIds = remember(callLinks) { callLinks.map { it.roomId } }
+                    LaunchedEffect(activeLinkIds) {
+                        if (activeLinkIds.isNotEmpty()) {
+                            client.refreshActiveCallLinks(activeLinkIds)
+                        }
+                    }
                     val linkItems = remember(callLinks) {
                         callLinks.map {
                             CallLinkItem(
