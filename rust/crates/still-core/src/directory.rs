@@ -55,6 +55,9 @@ const MAX_CONTACTS_SIZE: usize = 50 * 1024 * 1024;
 const PROFILE_MAX_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
 const STORAGE_CHECK_EVERY_MS: i64 = 6 * 3600 * 1000;
 const PINS_RETRY_AFTER_MS: i64 = 5 * 60 * 1000;
+/// Bumped whenever Still adds support for reading new Storage Service fields/records (v2 adds
+/// `TYPE_CALL_LINK`, `mutedUntilTimestamp`, `markedUnread`, and exact pin ordering).
+const CURRENT_STORAGE_READ_FORMAT: i64 = 2;
 // ManifestRecord.Identifier.Type
 const TYPE_CONTACT: i32 = 1;
 const TYPE_GROUP_V2: i32 = 3;
@@ -165,9 +168,13 @@ impl Directory {
     }
 
     async fn read_storage(&self, auth_ws: &ChatConnection, now: i64) -> Result<()> {
-        let (master_key, stored_version) = self.store.with_conn(|conn| {
+        let (master_key, stored_version, read_format) = self.store.with_conn(|conn| {
             let acct = AccountDao::new(conn);
-            Ok((acct.master_key()?, acct.get_i64(keys::STORAGE_VERSION)?))
+            Ok((
+                acct.master_key()?,
+                acct.get_i64(keys::STORAGE_VERSION)?,
+                acct.get_i64(keys::STORAGE_READ_FORMAT)?,
+            ))
         })?;
 
         let Some(master_key) = master_key else {
@@ -184,7 +191,9 @@ impl Directory {
             return Ok(());
         };
 
-        if stored_version == Some(manifest.version as i64) {
+        if stored_version == Some(manifest.version as i64)
+            && read_format == Some(CURRENT_STORAGE_READ_FORMAT)
+        {
             self.last_storage_check_ms.store(now, Ordering::Relaxed);
             return Ok(());
         }
@@ -207,10 +216,14 @@ impl Directory {
             read_storage_records(&self.transport, &auth, &storage_key, record_ikm, raw_keys)
                 .await?;
 
+        let call_links_read = records
+            .iter()
+            .filter(|r| matches!(r.record, Some(storage_record::Record::CallLink(_))))
+            .count();
         let (contacts, groups) = apply_storage_records(&self.store, &records, manifest.version)?;
         self.last_storage_check_ms.store(now, Ordering::Relaxed);
         log::info!(
-            "Read {contacts} contacts and {groups} groups from storage service (v{})",
+            "Read {contacts} contacts, {groups} groups, and {call_links_read} call links from storage service (v{})",
             manifest.version
         );
         Ok(())
@@ -1100,11 +1113,13 @@ fn pending_call_link_changes(
 }
 
 /// Remembers that this device wrote `version`, so that it is not read back. Returns `false` if
-/// `previous` had changes that were not read yet.
+/// `previous` had changes that were not read yet (or if the local DB hasn't performed a full
+/// `CURRENT_STORAGE_READ_FORMAT` read yet).
 fn note_own_write(store: &StillStore, previous: u64, version: u64) -> Result<bool> {
     Ok(store.transaction(|conn| {
         let acct = AccountDao::new(conn);
-        let up_to_date = acct.get_i64(keys::STORAGE_VERSION)? == Some(previous as i64);
+        let up_to_date = acct.get_i64(keys::STORAGE_VERSION)? == Some(previous as i64)
+            && acct.get_i64(keys::STORAGE_READ_FORMAT)? == Some(CURRENT_STORAGE_READ_FORMAT);
         if up_to_date {
             acct.put_i64(keys::STORAGE_VERSION, version as i64)?;
         }
@@ -1223,15 +1238,25 @@ pub fn apply_storage_records(
                     let Ok(room_id) = call_link_room_id_b64(&cl.root_key) else {
                         continue;
                     };
+                    let link_dao = CallLinkDao::new(conn);
+                    let already_revoked_locally = link_dao
+                        .get_by_room_id(&room_id)?
+                        .is_some_and(|r| r.revoked);
                     let admin =
                         (!cl.admin_passkey.is_empty()).then_some(cl.admin_passkey.as_slice());
-                    CallLinkDao::new(conn).upsert_from_sync(
+                    link_dao.upsert_from_sync(
                         &room_id,
                         &cl.root_key,
                         admin,
                         revoked,
                         now_millis(),
                     )?;
+                    // Self-heal: if this device previously revoked the link (e.g. under read-only
+                    // 0.2.6) while Storage Service still lists it active, queue its deletion
+                    // tombstone so Desktop and linked devices drop it too.
+                    if !revoked && already_revoked_locally {
+                        link_dao.add_pending_sync(&room_id, now_millis().max(1))?;
+                    }
                 }
                 _ => {}
             }
@@ -1302,7 +1327,9 @@ pub fn apply_storage_records(
         }
         dao.reapply_pending_flags()?;
 
-        AccountDao::new(conn).put_i64(keys::STORAGE_VERSION, version as i64)?;
+        let acct = AccountDao::new(conn);
+        acct.put_i64(keys::STORAGE_VERSION, version as i64)?;
+        acct.put_i64(keys::STORAGE_READ_FORMAT, CURRENT_STORAGE_READ_FORMAT)?;
         Ok(())
     })?;
 
@@ -1776,15 +1803,39 @@ mod tests {
             })
             .unwrap();
         let (pending, link_changes) = pending_call_link_changes(&store).unwrap();
-        assert_eq!(pending, vec![(room_b64, 99_000)]);
+        assert_eq!(pending, vec![(room_b64.clone(), 99_000)]);
         assert_eq!(
             link_changes,
             vec![CallLinkChange::Delete {
                 room_id: room_bytes,
-                root_key: rk,
+                root_key: rk.clone(),
                 deleted_at_ms: 99_000,
             }]
         );
+
+        // Self-heal: if a locally revoked link has no pending sync (e.g. revoked on 0.2.6) and a
+        // Storage Service read still shows it active, apply_storage_records queues a tombstone.
+        store
+            .with_conn(|c| CallLinkDao::new(c).remove_pending_sync(&room_b64, 99_000))
+            .unwrap();
+        assert!(pending_call_link_changes(&store).unwrap().0.is_empty());
+        let stale_remote_link = StorageRecord {
+            record: Some(storage_record::Record::CallLink(
+                still_signal::proto::signalservice::CallLinkRecord {
+                    root_key: rk.clone(),
+                    admin_passkey: vec![0xAB; 32],
+                    deleted_at_timestamp_ms: 0,
+                },
+            )),
+        };
+        apply_storage_records(&store, &[stale_remote_link], 11).unwrap();
+        let (healed_pending, healed_changes) = pending_call_link_changes(&store).unwrap();
+        assert_eq!(healed_pending.len(), 1);
+        assert!(healed_pending[0].1 > 0);
+        assert!(matches!(
+            healed_changes.as_slice(),
+            [CallLinkChange::Delete { room_id, .. }] if *room_id == room_bytes
+        ));
     }
 
     #[test]
