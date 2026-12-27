@@ -2049,16 +2049,16 @@ impl StillEngine {
         Ok(())
     }
 
-    /// Triggers an immediate Storage Service pull (used when opening Call Links or on sync prompt).
+    /// Triggers an immediate Storage Service sync pass (used when opening Call Links).
     pub fn refresh_storage_now(&self) {
         let Some(sess) = self.running_session() else {
             return;
         };
+        sess.directory.note_storage_changed();
         let events = Arc::clone(&self.events);
         self.runtime.spawn(async move {
-            if let Some(auth_ws) = sess.receive_loop.active_connection().await
-                && sess.directory.refresh_storage_force(&auth_ws).await.is_ok()
-            {
+            if let Some(auth_ws) = sess.receive_loop.active_connection().await {
+                sess.directory.refresh(&sess.send_queue, &auth_ws).await;
                 events.on_data_changed();
             }
         });
@@ -2397,20 +2397,6 @@ impl EventSink for EngineBridgeSink {
 
     fn on_group_call_update(&self, thread_id: i64, era_id: Option<String>) {
         self.events.on_group_call_update(thread_id, era_id);
-    }
-
-    fn on_storage_manifest_changed(&self) {
-        let Some(sess) = self.session() else {
-            return;
-        };
-        let events = Arc::clone(&self.events);
-        self.runtime_handle.spawn(async move {
-            if let Some(auth_ws) = sess.receive_loop.active_connection().await
-                && sess.directory.refresh_storage_force(&auth_ws).await.is_ok()
-            {
-                events.on_data_changed();
-            }
-        });
     }
 }
 

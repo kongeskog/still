@@ -163,12 +163,6 @@ impl Directory {
         read
     }
 
-    /// Reads Signal's Storage Service immediately (bypassing the 6-hour throttle), e.g. upon
-    /// opening the Calls tab or receiving `SyncMessage.FetchLatest(STORAGE_MANIFEST)`.
-    pub async fn refresh_storage_force(&self, auth_ws: &ChatConnection) -> Result<()> {
-        self.read_storage(auth_ws, now_millis()).await
-    }
-
     async fn read_storage(&self, auth_ws: &ChatConnection, now: i64) -> Result<()> {
         let (master_key, stored_version) = self.store.with_conn(|conn| {
             let acct = AccountDao::new(conn);
