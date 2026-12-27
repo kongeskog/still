@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
 import com.kongeskog.still.bridge.Spike
 import com.kongeskog.still.ui.ActiveCallBar
+import com.kongeskog.still.ui.ActiveGroupCallItem
 import com.kongeskog.still.ui.ActiveVoiceNote
 import com.kongeskog.still.ui.AttachmentMedia
 import com.kongeskog.still.ui.CallAudioKindUi
@@ -34,6 +35,11 @@ import com.kongeskog.still.ui.CallLinkItem
 import com.kongeskog.still.ui.CallLinkLobbyScreen
 import com.kongeskog.still.ui.CallLinkLobbyUi
 import com.kongeskog.still.ui.CallLinksScreen
+import com.kongeskog.still.ui.CallTargetItem
+import com.kongeskog.still.ui.CallsHomeScreen
+import com.kongeskog.still.ui.HomeBottomBar
+import com.kongeskog.still.ui.HomeTab
+import com.kongeskog.still.ui.NewCallScreen
 import com.kongeskog.still.ui.OpenCallLinkScreen
 import com.kongeskog.still.ui.CallParticipantUi
 import com.kongeskog.still.ui.CheckLine
@@ -226,6 +232,26 @@ class DemoActivity : ComponentActivity() {
                             ThreadItem(4, "Family", "", "", 0),
                         ),
                         status = null, onOpen = {}, onNew = {}, onSettings = {},
+                        bottomBar = { HomeBottomBar(HomeTab.Messages) {} },
+                    )
+                    "calls-home" -> CallsHomeScreen(
+                        links = listOf(
+                            CallLinkItem("r1", "Sunday Standup", "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt", requireApproval = true, isAdmin = true),
+                            CallLinkItem("r2", "", "https://signal.link/call/#key=crbn-mxzp-zprt-rxkr-mpqq-rtrr-cddc-bftt", requireApproval = false, isAdmin = false),
+                        ),
+                        activeGroupCalls = listOf(ActiveGroupCallItem(2L, "Book club", 3)),
+                        onSettings = {}, onNewCall = {}, onCreateLink = {}, onOpenLink = {}, onSelectLink = {},
+                        bottomBar = { HomeBottomBar(HomeTab.Calls) {} },
+                    )
+                    "new-call" -> NewCallScreen(
+                        targets = listOf(
+                            CallTargetItem(1, isGroup = false, name = "Ada Lovelace", detail = "+1 555 0101"),
+                            CallTargetItem(2, isGroup = true, name = "Book club", detail = "Group"),
+                            CallTargetItem(3, isGroup = false, name = "Grace Hopper", detail = "+1 555 0102"),
+                        ),
+                        inCall = false,
+                        onBack = {},
+                        onCall = {},
                     )
                     "chat", "chat-reply", "chat-rec" -> ConversationScreen(
                         "Book club", "Signal · 1 wk", bubbles, showSenders = true, largeText = false, enterSends = false,
@@ -668,7 +694,7 @@ class DemoActivity : ComponentActivity() {
                     "message" -> MessageScreen(MessageActionsUi("Yes. Ten at the gate?", "21 Nov, 9:14 AM", "Read", own = true, canEdit = true), {}, {}, {}, {}, {}, {}, {})
                     "details" -> DetailsScreen(DetailsUi(title = "Book club", label = "Group · 4 members", isGroup = true, timer = "1 wk", canEdit = true, muted = false, pinned = true, canLeave = true, members = people), {}, {}, {}, {}, {}, {})
                     "timer" -> TimerScreen(604800, { if (it == 0) "Off" else "$it s" }, {}, {})
-                    "contacts" -> ContactsScreen(people, {}, onNewGroup = {}, onCallLinks = {}) {}
+                    "contacts" -> ContactsScreen(people, {}, onNewGroup = {}) {}
                     "newgroup" -> NewGroupScreen(people, false, {}) { _, _ -> }
                     "chat-group-call" -> ConversationScreen(
                         "Book club", "Signal · 1 wk",

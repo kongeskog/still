@@ -183,4 +183,11 @@
     <string name="call_link_guest">Guest</string>
     <string name="clipboard_empty">Clipboard is empty.</string>
     <string name="call_link_update_failed">Could not update call link.</string>
+    <string name="messages">Messages</string>
+    <string name="calls">Calls</string>
+    <string name="new_call">New call</string>
+    <string name="create_call_link">Create a call link</string>
+    <string name="create_call_link_detail">Share a link for a voice call</string>
+    <string name="no_calls_yet">No call links yet. Create a link above or tap the call button to call a contact.</string>
+    <string name="group_label">Group</string>
 </resources>

@@ -183,4 +183,11 @@
     <string name="call_link_guest">Gast</string>
     <string name="clipboard_empty">Zwischenablage ist leer.</string>
     <string name="call_link_update_failed">Anruflink konnte nicht aktualisiert werden.</string>
+    <string name="messages">Nachrichten</string>
+    <string name="calls">Anrufe</string>
+    <string name="new_call">Neuer Anruf</string>
+    <string name="create_call_link">Anruflink erstellen</string>
+    <string name="create_call_link_detail">Link für einen Sprachanruf teilen</string>
+    <string name="no_calls_yet">Noch keine Anruflinks. Erstelle oben einen Link oder tippe auf den Anruf-Button.</string>
+    <string name="group_label">Gruppe</string>
 </resources>

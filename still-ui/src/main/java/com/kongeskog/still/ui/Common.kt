@@ -94,6 +94,57 @@ object Icons {
         arcToRelative(15f, 15f, 0f, false, true, -15f, -15f)
         arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
     }
+    val PhoneFilled = filledIcon("Calls") {
+        moveTo(6f, 3f); lineTo(9f, 3f); lineTo(10.5f, 7.5f); lineTo(8.5f, 9f)
+        arcToRelative(11f, 11f, 0f, false, false, 6.5f, 6.5f)
+        lineTo(16.5f, 13.5f); lineTo(21f, 15f); lineTo(21f, 18f)
+        arcToRelative(2f, 2f, 0f, false, true, -2f, 2f)
+        arcToRelative(15f, 15f, 0f, false, true, -15f, -15f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
+        close()
+    }
+    val PhonePlus = lineIcon("New call") {
+        moveTo(4.5f, 5.5f); lineTo(7.2f, 5.5f); lineTo(8.5f, 9.2f); lineTo(6.8f, 10.6f)
+        arcToRelative(9.5f, 9.5f, 0f, false, false, 6.6f, 6.6f)
+        lineTo(14.8f, 15.5f); lineTo(18.5f, 16.8f); lineTo(18.5f, 19.5f)
+        arcToRelative(1.8f, 1.8f, 0f, false, true, -1.8f, 1.8f)
+        arcToRelative(13.5f, 13.5f, 0f, false, true, -13.5f, -13.5f)
+        arcToRelative(1.8f, 1.8f, 0f, false, true, 1.8f, -1.8f)
+        close()
+        moveTo(17f, 3f); lineTo(17f, 10f)
+        moveTo(13.5f, 6.5f); lineTo(20.5f, 6.5f)
+    }
+    val Chat = lineIcon("Messages") {
+        moveTo(4f, 6f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
+        lineTo(18f, 4f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, 2f)
+        lineTo(20f, 15f)
+        arcToRelative(2f, 2f, 0f, false, true, -2f, 2f)
+        lineTo(9f, 17f)
+        lineTo(4f, 21f)
+        close()
+    }
+    val ChatFilled = filledIcon("Messages") {
+        moveTo(4f, 6f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
+        lineTo(18f, 4f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, 2f)
+        lineTo(20f, 15f)
+        arcToRelative(2f, 2f, 0f, false, true, -2f, 2f)
+        lineTo(9f, 17f)
+        lineTo(4f, 21f)
+        close()
+    }
+    val Link = lineIcon("Call link") {
+        moveTo(10f, 8f); lineTo(7f, 8f)
+        arcToRelative(4f, 4f, 0f, false, false, 0f, 8f)
+        lineTo(10f, 16f)
+        moveTo(14f, 8f); lineTo(17f, 8f)
+        arcToRelative(4f, 4f, 0f, false, true, 0f, 8f)
+        lineTo(14f, 16f)
+        moveTo(8f, 12f); lineTo(16f, 12f)
+    }
     val MicOff = lineIcon("Mute") {
         moveTo(9f, 6f); arcToRelative(3f, 3f, 0f, true, true, 6f, 0f); lineTo(15f, 11f); arcToRelative(3f, 3f, 0f, true, true, -6f, 0f); close()
         moveTo(6f, 11f); arcToRelative(6f, 6f, 0f, false, false, 12f, 0f); moveTo(12f, 17f); lineTo(12f, 21f)

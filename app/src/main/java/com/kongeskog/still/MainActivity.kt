@@ -12,9 +12,8 @@ import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -57,6 +56,7 @@ import com.kongeskog.still.ui.DetailsUi
 import com.kongeskog.still.ui.TimerScreen
 import com.kongeskog.still.ui.RenameScreen
 import com.kongeskog.still.ui.ActiveCallBar
+import com.kongeskog.still.ui.ActiveGroupCallItem
 import com.kongeskog.still.ui.CallAudioKindUi
 import com.kongeskog.still.ui.CallAudioOption
 import com.kongeskog.still.ui.CallAudioScreen
@@ -64,11 +64,15 @@ import com.kongeskog.still.ui.CallLinkDetailsScreen
 import com.kongeskog.still.ui.CallLinkItem
 import com.kongeskog.still.ui.CallLinkLobbyScreen
 import com.kongeskog.still.ui.CallLinkLobbyUi
-import com.kongeskog.still.ui.CallLinksScreen
 import com.kongeskog.still.ui.CallParticipantUi
 import com.kongeskog.still.ui.CallScreen
+import com.kongeskog.still.ui.CallTargetItem
 import com.kongeskog.still.ui.CallUi
+import com.kongeskog.still.ui.CallsHomeScreen
 import com.kongeskog.still.ui.CreateCallLinkScreen
+import com.kongeskog.still.ui.HomeBottomBar
+import com.kongeskog.still.ui.HomeTab
+import com.kongeskog.still.ui.NewCallScreen
 import com.kongeskog.still.ui.OpenCallLinkScreen
 import com.kongeskog.still.ui.PendingApprovalUi
 import com.kongeskog.still.ui.SendCallLinkPickerScreen
@@ -146,7 +150,7 @@ private sealed interface Nav {
     data object Checks : Nav
     data object Relink : Nav
     data object MakeMain : Nav
-    data object CallLinks : Nav
+    data object NewCall : Nav
     data object CreateCallLink : Nav
     data object OpenCallLink : Nav
     data class CallLinkDetails(val roomId: String) : Nav
@@ -369,12 +373,16 @@ class MainActivity : ComponentActivity() {
         // The connection must outlive the activity; starting here is allowed because we are in the foreground.
         LaunchedEffect(Unit) { ConnectionService.start(this@MainActivity) }
         val stack = remember { mutableStateListOf<Nav>(Nav.Threads) }
+        var homeTab by remember { mutableStateOf(HomeTab.Messages) }
+        val messagesListState = rememberLazyListState()
+        val callsListState = rememberLazyListState()
         val push = { nav: Nav -> stack.add(nav); Unit }
         val pop = { if (stack.size > 1) stack.removeAt(stack.lastIndex); Unit }
         val top = stack.last()
         val requested by requestedThread
         LaunchedEffect(requested) {
             requested?.let {
+                homeTab = HomeTab.Messages
                 stack.clear()
                 stack.addAll(listOf(Nav.Threads, Nav.Chat(it)))
                 requestedThread.value = null
@@ -382,6 +390,7 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(top) { shownThread = (top as? Nav.Chat)?.thread; publishVisible() }
         BackHandler(enabled = stack.size > 1, onBack = pop)
+        BackHandler(enabled = stack.size == 1 && homeTab == HomeTab.Calls) { homeTab = HomeTab.Messages }
         val scope = rememberCoroutineScope()
         // Device linking outlives the settings screen: a scan returns to the list, and the
         // confirmation has to be there when it does.
@@ -393,6 +402,8 @@ class MainActivity : ComponentActivity() {
         // instead of an empty screen followed by a second redraw.
         val threads by remember { client.threads() }.collectAsState(emptyList())
         val archived by remember { client.archivedCount() }.collectAsState(0)
+        val callLinks by remember { client.callLinks() }.collectAsState(emptyList())
+        val groupPeeks by client.groupCallPeeks.collectAsState()
         // The message being replied to, per conversation, survives a visit to another screen.
         var reply by remember { mutableStateOf<Pair<Long, Long>?>(null) }
         var editing by remember { mutableStateOf<Pair<Long, Long>?>(null) }
@@ -625,20 +636,66 @@ class MainActivity : ComponentActivity() {
                         else -> shownConnection = connection
                     }
                 }
-                val threadItems = remember(threads) {
-                    threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                // A connection problem matters most, then a running import, then a build that is getting old.
+                val statusText = shownConnection?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue }
+                val statusClick: (() -> Unit)? = if (shownConnection == "Signed out by Signal. Link again.") ({ push(Nav.Relink) }) else null
+                val bottomBar: @Composable () -> Unit = { HomeBottomBar(homeTab) { homeTab = it } }
+
+                if (homeTab == HomeTab.Messages) {
+                    val threadItems = remember(threads) {
+                        threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                    }
+                    ConversationListScreen(
+                        archived = archived, onArchived = { push(Nav.Archived) },
+                        threads = threadItems,
+                        status = statusText,
+                        onOpen = { push(Nav.Chat(it)) },
+                        onNew = { push(Nav.Contacts) },
+                        onSettings = { push(Nav.Settings(SettingsPage.Main)) },
+                        onSearch = { push(Nav.Search) },
+                        onStatusClick = statusClick,
+                        listState = messagesListState,
+                        bottomBar = bottomBar,
+                    )
+                } else {
+                    LaunchedEffect(Unit) { client.refreshCallLinksFromStorage() }
+                    val linkItems = remember(callLinks) {
+                        callLinks.map {
+                            CallLinkItem(
+                                roomId = it.roomId,
+                                name = it.name,
+                                url = it.url,
+                                requireApproval = it.requireApproval,
+                                isAdmin = it.isAdmin,
+                                revoked = it.revoked,
+                            )
+                        }
+                    }
+                    val activeGroupCalls = remember(threads, groupPeeks) {
+                        threads.filter { it.isGroup && !it.blocked }.mapNotNull { t ->
+                            val count = groupPeeks[t.id]?.activeCount ?: 0
+                            if (count > 0) ActiveGroupCallItem(t.id, t.title, count) else null
+                        }
+                    }
+                    CallsHomeScreen(
+                        links = linkItems,
+                        activeGroupCalls = activeGroupCalls,
+                        inCall = call.phase != CallPhase.Idle,
+                        status = statusText,
+                        onStatusClick = statusClick,
+                        onSettings = { push(Nav.Settings(SettingsPage.Main)) },
+                        onNewCall = { push(Nav.NewCall) },
+                        onCreateLink = { push(Nav.CreateCallLink) },
+                        onOpenLink = { push(Nav.OpenCallLink) },
+                        onSelectLink = { push(Nav.CallLinkDetails(it)) },
+                        onJoinGroupCall = { tid ->
+                            player.pause()
+                            withMicrophone { client.joinGroupCall(tid) }
+                        },
+                        listState = callsListState,
+                        bottomBar = bottomBar,
+                    )
                 }
-                ConversationListScreen(
-                    archived = archived, onArchived = { push(Nav.Archived) },
-                    threads = threadItems,
-                    // A connection problem matters most, then a running import, then a build that is getting old.
-                    status = shownConnection?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
-                    onOpen = { push(Nav.Chat(it)) },
-                    onNew = { push(Nav.Contacts) },
-                    onSettings = { push(Nav.Settings(SettingsPage.Main)) },
-                    onSearch = { push(Nav.Search) },
-                    onStatusClick = if (shownConnection == "Signed out by Signal. Link again.") ({ push(Nav.Relink) }) else null,
-                )
             }
             is Nav.Chat -> key(top.thread) {
                 Conversation(
@@ -740,7 +797,6 @@ class MainActivity : ComponentActivity() {
                     contactItems,
                     onBack = pop,
                     onNewGroup = { pop(); push(Nav.NewGroup) },
-                    onCallLinks = { pop(); push(Nav.CallLinks) },
                     onOpen = { id ->
                         scope.launch {
                             val thread = runCatching { client.threadWith(id) }.getOrNull() ?: return@launch
@@ -854,27 +910,39 @@ class MainActivity : ComponentActivity() {
                     },
                 )
             }
-            Nav.CallLinks -> {
-                LaunchedEffect(Unit) { client.refreshCallLinksFromStorage() }
-                val links by remember { client.callLinks() }.collectAsState(emptyList())
-                val items = remember(links) {
-                    links.map {
-                        CallLinkItem(
-                            roomId = it.roomId,
-                            name = it.name,
-                            url = it.url,
-                            requireApproval = it.requireApproval,
-                            isAdmin = it.isAdmin,
-                        )
+            Nav.NewCall -> {
+                val contacts by remember { client.contacts() }.collectAsState(lastContacts)
+                if (contacts != null) lastContacts = contacts
+                val list = contacts ?: return@CompositionLocalProvider
+                val groupLabel = getString(com.kongeskog.still.ui.R.string.group_label)
+                val targets = remember(list, threads, groupLabel) {
+                    val contactTargets = list.map { CallTargetItem(it.id, isGroup = false, name = it.name, detail = it.number) }
+                    val groupTargets = threads.filter { it.isGroup && !it.blocked }.map {
+                        CallTargetItem(it.id, isGroup = true, name = it.title, detail = groupLabel)
+                    }
+                    (contactTargets + groupTargets).sortedBy { it.name.lowercase() }
+                }
+                NewCallScreen(
+                    targets = targets,
+                    inCall = call.phase != CallPhase.Idle,
+                    onBack = pop,
+                ) { target ->
+                    if (target.isGroup) {
+                        pop()
+                        player.pause()
+                        withMicrophone { client.startGroupCall(target.id, ringIfEmpty = true) }
+                    } else {
+                        scope.launch {
+                            val thread = runCatching { client.threadWith(target.id) }.getOrNull() ?: return@launch
+                            pop()
+                            player.pause()
+                            withMicrophone {
+                                ConnectionService.start(this@MainActivity)
+                                client.startCall(thread)
+                            }
+                        }
                     }
                 }
-                CallLinksScreen(
-                    links = items,
-                    onBack = pop,
-                    onCreate = { push(Nav.CreateCallLink) },
-                    onOpenLink = { push(Nav.OpenCallLink) },
-                    onSelect = { push(Nav.CallLinkDetails(it)) },
-                )
             }
             Nav.CreateCallLink -> {
                 var busy by remember { mutableStateOf(false) }
@@ -1016,6 +1084,7 @@ class MainActivity : ComponentActivity() {
                 }
                 SendCallLinkPickerScreen(threadItems, onBack = pop) { threadId ->
                     client.enqueueText(threadId, top.url)
+                    homeTab = HomeTab.Messages
                     stack.clear()
                     stack.addAll(listOf(Nav.Threads, Nav.Chat(threadId)))
                 }

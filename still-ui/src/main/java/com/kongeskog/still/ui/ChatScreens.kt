@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -76,12 +77,60 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mudita.mmd.components.divider.HorizontalDividerMMD
+import com.mudita.mmd.components.nav_bar.NavigationBarItemMMD
+import com.mudita.mmd.components.nav_bar.NavigationBarMMD
 import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldDefaultsMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
 import kotlinx.coroutines.delay
 
 data class ThreadItem(val id: Long, val title: String, val snippet: String, val time: String, val unread: Int)
+
+/** Top-level destinations in Still's bottom navigation bar, mirroring Signal's Messages / Calls split. */
+enum class HomeTab { Messages, Calls }
+
+/** Persistent Mudita MMD bottom navigation bar switching between Messages and Calls. */
+@Composable
+fun HomeBottomBar(selected: HomeTab, onSelect: (HomeTab) -> Unit) {
+    NavigationBarMMD {
+        NavigationBarItemMMD(
+            selected = selected == HomeTab.Messages,
+            onClick = { onSelect(HomeTab.Messages) },
+            icon = {
+                Icon(
+                    if (selected == HomeTab.Messages) Icons.ChatFilled else Icons.Chat,
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                )
+            },
+            label = {
+                TextMMD(
+                    stringResource(R.string.messages),
+                    fontWeight = if (selected == HomeTab.Messages) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
+                )
+            },
+        )
+        NavigationBarItemMMD(
+            selected = selected == HomeTab.Calls,
+            onClick = { onSelect(HomeTab.Calls) },
+            icon = {
+                Icon(
+                    if (selected == HomeTab.Calls) Icons.PhoneFilled else Icons.Phone,
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                )
+            },
+            label = {
+                TextMMD(
+                    stringResource(R.string.calls),
+                    fontWeight = if (selected == HomeTab.Calls) FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
+                )
+            },
+        )
+    }
+}
 
 /** The conversation list, laid out like the list in Messages. */
 @Composable
@@ -93,6 +142,10 @@ fun ConversationListScreen(
     onBack: (() -> Unit)? = null,
     /** Optional tap action for actionable status bars (e.g. "Signed out by Signal. Link again."). */
     onStatusClick: (() -> Unit)? = null,
+    /** Hoisted scroll state so switching tabs preserves the conversation list position. */
+    listState: LazyListState = rememberLazyListState(),
+    /** Optional bottom navigation bar shown on the top-level Messages tab. */
+    bottomBar: (@Composable () -> Unit)? = null,
 ) {
     Screen(if (onBack != null) stringResource(R.string.archived) else "Still", onBack, actions = {
         if (onBack == null) {
@@ -106,7 +159,7 @@ fun ConversationListScreen(
                 // A new account's first screen: say why it is empty and where to start.
                 TextMMD(stringResource(R.string.no_conversations_yet_tap_to_write_to_som), Modifier.padding(16.dp), style = MaterialTheme.typography.bodyLarge)
             }
-            LazyColumn(Modifier.fillMaxSize()) {
+            LazyColumn(Modifier.fillMaxSize(), state = listState) {
                 items(threads.size, key = { threads[it].id }) { i ->
                     val thread = threads[i]
                     val unread = thread.unread > 0
@@ -147,6 +200,7 @@ fun ConversationListScreen(
                 if (onStatusClick != null) Icon(Icons.Chevron, null, Modifier.size(20.dp))
             }
         }
+        bottomBar?.invoke()
     }
 }
 

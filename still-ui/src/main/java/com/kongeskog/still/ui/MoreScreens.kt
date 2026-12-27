@@ -2,18 +2,25 @@ package com.kongeskog.still.ui
 
 import android.content.ClipboardManager
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
@@ -442,7 +449,20 @@ fun SettingsScreen(page: SettingsPage, state: SettingsUi, actions: SettingsActio
     }
 }
 
-// --- Signal Call Links ---
+// --- Signal Calls Tab & Call Links ---
+
+data class ActiveGroupCallItem(
+    val threadId: Long,
+    val title: String,
+    val activeCount: Int,
+)
+
+data class CallTargetItem(
+    val id: Long,
+    val isGroup: Boolean,
+    val name: String,
+    val detail: String?,
+)
 
 data class CallLinkItem(
     val roomId: String,
@@ -452,6 +472,232 @@ data class CallLinkItem(
     val isAdmin: Boolean,
     val revoked: Boolean = false,
 )
+
+/**
+ * Top-level Calls tab mirroring Signal's Calls screen:
+ * - Top bar shows Settings + primary Phone+ button to search contacts/groups and start a call.
+ * - "Create a call link" is pinned at the top of the list, followed by "Open a call link",
+ *   any live group calls, and saved/synced Signal Call Links.
+ */
+@Composable
+fun CallsHomeScreen(
+    links: List<CallLinkItem>,
+    activeGroupCalls: List<ActiveGroupCallItem> = emptyList(),
+    inCall: Boolean = false,
+    status: String? = null,
+    onStatusClick: (() -> Unit)? = null,
+    onSettings: () -> Unit,
+    onNewCall: () -> Unit,
+    onCreateLink: () -> Unit,
+    onOpenLink: () -> Unit,
+    onSelectLink: (String) -> Unit,
+    onJoinGroupCall: (Long) -> Unit = {},
+    listState: LazyListState = rememberLazyListState(),
+    bottomBar: (@Composable () -> Unit)? = null,
+) {
+    Screen(stringResource(R.string.calls), onBack = null, actions = {
+        BarAction(Icons.Settings, stringResource(R.string.settings), onSettings)
+        BarPrimary(Icons.PhonePlus, stringResource(R.string.new_call), onNewCall)
+    }) {
+        Column(Modifier.weight(1f).fillMaxWidth()) {
+            // Pinned at the top of the Calls list (matches Signal's Calls tab).
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .height(72.dp)
+                    .clickable(onClick = onCreateLink)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .border(2.dp, Color.Black, RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Link, null, Modifier.size(22.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    TextMMD(
+                        stringResource(R.string.create_call_link),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextMMD(
+                        stringResource(R.string.create_call_link_detail),
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(Icons.Chevron, null, Modifier.size(24.dp))
+            }
+            HorizontalDividerMMD(thickness = 1.dp)
+
+            LazyColumn(Modifier.fillMaxSize(), state = listState) {
+                item(key = "open_link") {
+                    NavRow(
+                        stringResource(R.string.open_call_link),
+                        stringResource(R.string.paste_call_link),
+                        onClick = onOpenLink,
+                    )
+                }
+                if (!inCall && activeGroupCalls.isNotEmpty()) {
+                    items(activeGroupCalls.size, key = { "group_${activeGroupCalls[it].threadId}" }) { i ->
+                        val g = activeGroupCalls[i]
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(72.dp)
+                                .clickable { onJoinGroupCall(g.threadId) }
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Phone, null, Modifier.size(22.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                TextMMD(
+                                    g.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TextMMD(
+                                    stringResource(R.string.group_call_active, g.activeCount),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                Modifier
+                                    .border(2.dp, Color.Black, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TextMMD(stringResource(R.string.join), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        DottedDivider()
+                    }
+                }
+                if (links.isEmpty() && activeGroupCalls.isEmpty()) {
+                    item(key = "empty") {
+                        TextMMD(
+                            stringResource(R.string.no_calls_yet),
+                            Modifier.padding(16.dp),
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                    }
+                } else {
+                    items(links.size, key = { links[it].roomId }) { i ->
+                        val link = links[i]
+                        val title = link.name.ifBlank { stringResource(R.string.signal_call) }
+                        val approval = if (link.requireApproval) {
+                            stringResource(R.string.approval_required)
+                        } else {
+                            stringResource(R.string.open_to_anyone)
+                        }
+                        val detail = if (link.isAdmin) approval else "$approval · ${stringResource(R.string.call_link_guest)}"
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(72.dp)
+                                .clickable { onSelectLink(link.roomId) }
+                                .padding(horizontal = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Link, null, Modifier.size(22.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                TextMMD(
+                                    title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                TextMMD(
+                                    detail,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Icon(Icons.Chevron, null, Modifier.size(24.dp))
+                        }
+                        DottedDivider()
+                    }
+                }
+            }
+        }
+        if (status != null) {
+            HorizontalDividerMMD()
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .then(if (onStatusClick != null) Modifier.clickable(onClick = onStatusClick) else Modifier)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextMMD(status, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (onStatusClick != null) Icon(Icons.Chevron, null, Modifier.size(20.dp))
+            }
+        }
+        bottomBar?.invoke()
+    }
+}
+
+/** Searchable picker opened from the Calls tab's Phone+ action to place a 1:1 or group voice call. */
+@Composable
+fun NewCallScreen(
+    targets: List<CallTargetItem>,
+    inCall: Boolean,
+    onBack: () -> Unit,
+    onCall: (CallTargetItem) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val q = query.trim()
+    val shown = if (q.isEmpty()) targets else targets.filter {
+        it.name.contains(q, ignoreCase = true) || (it.detail?.contains(q, ignoreCase = true) == true)
+    }
+    Screen(stringResource(R.string.new_call), onBack) {
+        TextFieldMMD(
+            value = query,
+            onValueChange = { query = it },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            textStyle = MaterialTheme.typography.bodyLarge,
+            singleLine = true,
+            placeholder = { TextMMD(stringResource(R.string.search), style = MaterialTheme.typography.bodyLarge) },
+        )
+        if (inCall) {
+            TextMMD(
+                stringResource(R.string.already_in_call_hint),
+                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            HorizontalDividerMMD(thickness = 1.dp)
+        }
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(shown.size, key = { "${if (shown[it].isGroup) "g" else "c"}_${shown[it].id}" }) { i ->
+                val target = shown[i]
+                ListRow(
+                    title = target.name,
+                    detail = target.detail,
+                    onClick = if (inCall) null else ({ onCall(target) }),
+                ) {
+                    Icon(Icons.Phone, stringResource(R.string.call), Modifier.size(22.dp))
+                }
+            }
+        }
+    }
+}
 
 /** Lists saved/synced Signal Call Links, with actions to create a new link or paste an existing one. */
 @Composable
