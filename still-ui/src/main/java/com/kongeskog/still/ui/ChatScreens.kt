@@ -151,7 +151,7 @@ fun ConversationListScreen(
         if (onBack == null) {
             BarAction(Icons.Search, stringResource(R.string.search), onSearch)
             BarAction(Icons.Settings, stringResource(R.string.settings), onSettings)
-            BarPrimary(Icons.Plus, stringResource(R.string.new_message), onNew)
+            BarPrimary(Icons.ChatPlus, stringResource(R.string.new_message), onNew)
         }
     }) {
         Column(Modifier.weight(1f).fillMaxWidth()) {

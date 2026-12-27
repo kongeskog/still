@@ -136,6 +136,18 @@ object Icons {
         lineTo(4f, 21f)
         close()
     }
+    val ChatPlus = lineIcon("New message") {
+        moveTo(12f, 5.5f)
+        lineTo(5.5f, 5.5f)
+        arcToRelative(2f, 2f, 0f, false, false, -2f, 2f)
+        lineTo(3.5f, 20.5f)
+        lineTo(8f, 17.5f)
+        lineTo(17.5f, 17.5f)
+        arcToRelative(2f, 2f, 0f, false, false, 2f, -2f)
+        lineTo(19.5f, 12f)
+        moveTo(17f, 3f); lineTo(17f, 10f)
+        moveTo(13.5f, 6.5f); lineTo(20.5f, 6.5f)
+    }
     val Link = lineIcon("Call link") {
         moveTo(10f, 8f); lineTo(7f, 8f)
         arcToRelative(4f, 4f, 0f, false, false, 0f, 8f)

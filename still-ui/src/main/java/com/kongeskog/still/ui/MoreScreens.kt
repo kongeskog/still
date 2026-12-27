@@ -38,6 +38,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mudita.mmd.components.divider.HorizontalDividerMMD
+import com.mudita.mmd.components.menus.DropdownMenuItemMMD
+import com.mudita.mmd.components.menus.DropdownMenuMMD
 import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
 import androidx.compose.foundation.lazy.LazyColumn
@@ -495,7 +497,20 @@ fun CallsHomeScreen(
     listState: LazyListState = rememberLazyListState(),
     bottomBar: (@Composable () -> Unit)? = null,
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
     Screen(stringResource(R.string.calls), onBack = null, actions = {
+        Box {
+            BarAction(Icons.More, stringResource(R.string.more)) { menuOpen = true }
+            DropdownMenuMMD(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItemMMD(
+                    text = { TextMMD(stringResource(R.string.open_call_link), style = MaterialTheme.typography.bodyLarge) },
+                    onClick = {
+                        menuOpen = false
+                        onOpenLink()
+                    },
+                )
+            }
+        }
         BarAction(Icons.Settings, stringResource(R.string.settings), onSettings)
         BarPrimary(Icons.PhonePlus, stringResource(R.string.new_call), onNewCall)
     }) {
@@ -538,13 +553,6 @@ fun CallsHomeScreen(
             HorizontalDividerMMD(thickness = 1.dp)
 
             LazyColumn(Modifier.fillMaxSize(), state = listState) {
-                item(key = "open_link") {
-                    NavRow(
-                        stringResource(R.string.open_call_link),
-                        stringResource(R.string.paste_call_link),
-                        onClick = onOpenLink,
-                    )
-                }
                 if (!inCall && activeGroupCalls.isNotEmpty()) {
                     items(activeGroupCalls.size, key = { "group_${activeGroupCalls[it].threadId}" }) { i ->
                         val g = activeGroupCalls[i]
