@@ -26,7 +26,6 @@ import kotlin.math.abs
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,7 +43,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -55,10 +54,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,7 +66,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -84,7 +80,6 @@ import com.mudita.mmd.components.text.TextMMD
 import com.mudita.mmd.components.text_field.TextFieldDefaultsMMD
 import com.mudita.mmd.components.text_field.TextFieldMMD
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 data class ThreadItem(val id: Long, val title: String, val snippet: String, val time: String, val unread: Int)
 
@@ -249,9 +244,11 @@ fun ConversationScreen(
     conversationKey: Any = title,
     onSend: ((String) -> Unit)?,
 ) {
-    val list = rememberLazyListState(initialFirstVisibleItemIndex = (messages.size - 1).coerceAtLeast(0))
-    val scope = rememberCoroutineScope()
-    var height by remember { mutableIntStateOf(0) }
+    // Bottom-anchored LazyColumn (`reverseLayout = true`): index 0 is always the newest message,
+    // so opening a conversation starts at the exact bottom on Frame 1, async photos grow upward
+    // without pushing newer messages off-screen, keyboard resize stays pinned to the bottom, and
+    // loading earlier messages appends above without jumping scroll position.
+    val list = remember(conversationKey) { LazyListState(firstVisibleItemIndex = 0, firstVisibleItemScrollOffset = 0) }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     // A tap on the messages closes the keyboard; a drag still scrolls.
@@ -262,8 +259,13 @@ fun ConversationScreen(
     val tapToDismiss = Modifier.pointerInput(Unit) {
         detectTapGestures { dismissKeyboard() }
     }
-    LaunchedEffect(messages.lastOrNull()?.id) {
-        if (messages.isNotEmpty()) list.scrollToItem(messages.lastIndex, Int.MAX_VALUE / 2)
+    val newestId = messages.lastOrNull()?.id
+    var seenNewestId by remember(conversationKey) { mutableStateOf(newestId) }
+    LaunchedEffect(conversationKey, newestId) {
+        if (newestId != null && newestId != seenNewestId) {
+            seenNewestId = newestId
+            list.scrollToItem(0)
+        }
     }
 
     Screen(title, onBack, label, onTitle = onDetails, showVoiceBar = false, actions = {
@@ -277,24 +279,14 @@ fun ConversationScreen(
                 Spacer(Modifier.fillMaxSize().then(tapToDismiss))
             } else {
                 LazyColumn(
-                    modifier = Modifier.fillMaxSize().then(tapToDismiss).onSizeChanged { size ->
-                        // The keyboard takes height from the bottom; keep the newest text in view.
-                        val lost = height - size.height
-                        height = size.height
-                        if (lost > 0) scope.launch { list.scrollBy(lost.toFloat()) }
-                    },
+                    modifier = Modifier.fillMaxSize().then(tapToDismiss),
                     state = list,
+                    reverseLayout = true,
                     contentPadding = PaddingValues(12.dp, 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(0.dp, Alignment.Bottom),
+                    verticalArrangement = Arrangement.Bottom,
                 ) {
-                    if (onLoadEarlier != null) {
-                        item(key = "earlier") {
-                            Box(Modifier.fillMaxWidth().height(48.dp).clickable(onClick = onLoadEarlier), contentAlignment = Alignment.Center) {
-                                TextMMD(stringResource(R.string.load_earlier), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                    items(messages.size, key = { messages[it].id }) { index ->
+                    items(messages.size, key = { revIndex -> messages[messages.lastIndex - revIndex].id }) { revIndex ->
+                        val index = messages.lastIndex - revIndex
                         val item = messages[index]
                         val topGap = when {
                             index == 0 -> 0.dp
@@ -305,6 +297,13 @@ fun ConversationScreen(
                             item, showSenders, largeText, voicePlayback, topGap,
                             onMessage, onRetry, onAttachment, onOpenCallLink, onVoiceSpeed, onVoiceSeek, dismissKeyboard,
                         )
+                    }
+                    if (onLoadEarlier != null) {
+                        item(key = "earlier") {
+                            Box(Modifier.fillMaxWidth().height(48.dp).clickable(onClick = onLoadEarlier), contentAlignment = Alignment.Center) {
+                                TextMMD(stringResource(R.string.load_earlier), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }

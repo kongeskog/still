@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -639,21 +640,23 @@ class MainActivity : ComponentActivity() {
                     onStatusClick = if (shownConnection == "Signed out by Signal. Link again.") ({ push(Nav.Relink) }) else null,
                 )
             }
-            is Nav.Chat -> Conversation(
-                client, top.thread, settings,
-                initialThread = threads.firstOrNull { it.id == top.thread },
-                inCall = call.phase != CallPhase.Idle,
-                activeCallRoomId = call.roomId.takeIf { call.phase != CallPhase.Idle && call.kind == CallKind.CallLink },
-                replyTo = reply?.takeIf { it.first == top.thread }?.second,
-                onReplyDone = { reply = null },
-                editing = editing?.takeIf { it.first == top.thread }?.second,
-                onEditDone = { editing = null },
-                onBack = pop,
-                onDetails = { push(Nav.Details(top.thread)) },
-                onMessage = { push(Nav.Message(top.thread, it)) },
-                onPhoto = { path, contentType, name -> push(Nav.Photo(path, contentType, name)) },
-                onOpenCallLink = ::openCallLink,
-            )
+            is Nav.Chat -> key(top.thread) {
+                Conversation(
+                    client, top.thread, settings,
+                    initialThread = threads.firstOrNull { it.id == top.thread },
+                    inCall = call.phase != CallPhase.Idle,
+                    activeCallRoomId = call.roomId.takeIf { call.phase != CallPhase.Idle && call.kind == CallKind.CallLink },
+                    replyTo = reply?.takeIf { it.first == top.thread }?.second,
+                    onReplyDone = { reply = null },
+                    editing = editing?.takeIf { it.first == top.thread }?.second,
+                    onEditDone = { editing = null },
+                    onBack = pop,
+                    onDetails = { push(Nav.Details(top.thread)) },
+                    onMessage = { push(Nav.Message(top.thread, it)) },
+                    onPhoto = { path, contentType, name -> push(Nav.Photo(path, contentType, name)) },
+                    onOpenCallLink = ::openCallLink,
+                )
+            }
             is Nav.Photo -> PhotoPage(client, top, onBack = pop)
             is Nav.Message -> MessagePage(
                 client, top, settings, onBack = pop,
