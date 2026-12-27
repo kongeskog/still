@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
+use still_signal::calling::call_link_room_id_b64;
 use still_signal::cipher::parse_service_id;
 use still_signal::directory::group_id_b64_from_master_key;
 use still_signal::proto::signalservice::{
@@ -18,6 +19,7 @@ use still_signal::proto::signalservice::{
     receipt_message, sync_message,
 };
 use still_store::StillStore;
+use still_store::call_links::CallLinkDao;
 use still_store::chats::{
     AttachmentRow, ChatDao, MESSAGE_KIND_EVENT, MESSAGE_KIND_NORMAL, MESSAGE_STATUS_DELIVERED,
     MESSAGE_STATUS_READ, MESSAGE_STATUS_SENDING, MESSAGE_STATUS_SENT, MessageRow, RecipientRow,
@@ -73,6 +75,7 @@ impl EnvelopeProcessor {
     ) -> Result<Option<NewMessage>> {
         let now = now_millis();
         let mut read_elsewhere_threads = Vec::new();
+        let mut group_call_updates: Vec<(i64, Option<String>)> = Vec::new();
 
         let created = self.store.transaction(|conn| {
             let dao = ChatDao::new(conn);
@@ -80,7 +83,14 @@ impl EnvelopeProcessor {
 
             match content.content.as_ref() {
                 Some(content::Content::DataMessage(dm)) if sender_aci != self.self_aci => {
-                    created = self.incoming(&dao, dm, sender_aci, sender_e164, now)?;
+                    created = self.incoming(
+                        &dao,
+                        dm,
+                        sender_aci,
+                        sender_e164,
+                        now,
+                        &mut group_call_updates,
+                    )?;
                 }
                 Some(content::Content::EditMessage(em)) if sender_aci != self.self_aci => {
                     let rid = self.upsert_recipient(&dao, sender_aci, sender_e164)?;
@@ -102,12 +112,30 @@ impl EnvelopeProcessor {
                 }
                 Some(content::Content::SyncMessage(sync)) => {
                     if let Some(sync_message::Content::Sent(sent)) = sync.content.as_ref() {
-                        if let Some(tid) = self.apply_sync_sent(&dao, sent, now)? {
+                        if let Some(tid) =
+                            self.apply_sync_sent(&dao, sent, now, &mut group_call_updates)?
+                        {
                             read_elsewhere_threads.push(tid);
                         }
                         if let Some(edit) = sent.edit_message.as_ref() {
                             self.apply_edit(&dao, edit, None, now)?;
                         }
+                    } else if let Some(sync_message::Content::CallLinkUpdate(clu)) =
+                        sync.content.as_ref()
+                        && clu
+                            .r#type
+                            .unwrap_or(sync_message::call_link_update::Type::Update as i32)
+                            == sync_message::call_link_update::Type::Update as i32
+                        && let Some(root_key) = clu.root_key.as_deref()
+                        && let Ok(room_id) = call_link_room_id_b64(root_key)
+                    {
+                        CallLinkDao::new(conn).upsert_from_sync(
+                            &room_id,
+                            root_key,
+                            clu.admin_passkey.as_deref(),
+                            false,
+                            now,
+                        )?;
                     }
                     for r in &sync.read {
                         if let Some(tid) = self.apply_read_elsewhere(&dao, r, now)? {
@@ -126,6 +154,9 @@ impl EnvelopeProcessor {
 
         for tid in read_elsewhere_threads {
             self.events.on_read_elsewhere(tid);
+        }
+        for (tid, era_id) in group_call_updates {
+            self.events.on_group_call_update(tid, era_id);
         }
         Ok(created)
     }
@@ -293,6 +324,7 @@ impl EnvelopeProcessor {
         sender_aci: &str,
         sender_e164: Option<&str>,
         now: i64,
+        group_call_updates: &mut Vec<(i64, Option<String>)>,
     ) -> still_store::Result<Option<NewMessage>> {
         let sender = self.upsert_recipient(dao, sender_aci, sender_e164)?;
         if let Some(pk) = message.profile_key.as_deref() {
@@ -307,6 +339,11 @@ impl EnvelopeProcessor {
         };
         if dao.thread(thread)?.is_some_and(|t| t.blocked) {
             return Ok(None);
+        }
+        if message.group_v2.is_some()
+            && let Some(gcu) = message.group_call_update.as_ref()
+        {
+            group_call_updates.push((thread, gcu.era_id.clone().filter(|e| !e.is_empty())));
         }
         let body = self.render_text(dao, message)?;
         let displayable = is_displayable(message, body.as_deref());
@@ -347,6 +384,7 @@ impl EnvelopeProcessor {
         dao: &ChatDao<'_>,
         sent: &sync_message::Sent,
         now: i64,
+        group_call_updates: &mut Vec<(i64, Option<String>)>,
     ) -> still_store::Result<Option<i64>> {
         let Some(message) = sent.message.as_ref() else {
             return Ok(None);
@@ -370,6 +408,12 @@ impl EnvelopeProcessor {
             return Ok(None);
         };
 
+        let is_group_call_update =
+            message.group_v2.is_some() && message.group_call_update.is_some();
+        if is_group_call_update && let Some(gcu) = message.group_call_update.as_ref() {
+            group_call_updates.push((thread, gcu.era_id.clone().filter(|e| !e.is_empty())));
+        }
+
         let body = self.render_text(dao, message)?;
         let displayable = is_displayable(message, body.as_deref());
         apply_timer(dao, thread, message, displayable)?;
@@ -377,8 +421,9 @@ impl EnvelopeProcessor {
             return Ok(None);
         };
         self.apply_changes(dao, message, None)?;
-        if let Some(ev) = event_text(message) {
-            insert_event(dao, thread, None, sent_at, now, &ev, false)?;
+        let ev = event_text(message);
+        if let Some(ref ev_text) = ev {
+            insert_event(dao, thread, None, sent_at, now, ev_text, false)?;
         }
         if displayable {
             let _ = self.insert_data_message(
@@ -392,6 +437,16 @@ impl EnvelopeProcessor {
                 0,
                 sent.expiration_start_timestamp.map(|t| t as i64),
             )?;
+        }
+        // A bare group_call_update sent when joining/leaving a call on another device does not
+        // mean the user read unread chat messages in that group.
+        if is_group_call_update
+            && !displayable
+            && ev.is_none()
+            && message.reaction.is_none()
+            && message.delete.is_none()
+        {
+            return Ok(None);
         }
         let _ = dao.mark_thread_read(thread, now)?;
         Ok(Some(thread))
@@ -930,9 +985,6 @@ fn event_text(message: &DataMessage) -> Option<String> {
     {
         return Some("Group updated".into());
     }
-    if message.group_call_update.is_some() {
-        return Some("Group call started".into());
-    }
     None
 }
 
@@ -1113,6 +1165,173 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        drop(store);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn group_call_update_peeks_without_timeline_spam_dm_spoof_or_unread_wipe() {
+        use std::sync::Mutex;
+
+        struct RecordingSink {
+            group_call_updates: Mutex<Vec<(i64, Option<String>)>>,
+            read_elsewhere: Mutex<Vec<i64>>,
+        }
+        impl EventSink for RecordingSink {
+            fn on_group_call_update(&self, thread_id: i64, era_id: Option<String>) {
+                self.group_call_updates
+                    .lock()
+                    .unwrap()
+                    .push((thread_id, era_id));
+            }
+            fn on_read_elsewhere(&self, thread_id: i64) {
+                self.read_elsewhere.lock().unwrap().push(thread_id);
+            }
+        }
+
+        let (store, path) = temp_store("gcu");
+        let sink = Arc::new(RecordingSink {
+            group_call_updates: Mutex::new(Vec::new()),
+            read_elsewhere: Mutex::new(Vec::new()),
+        });
+        let self_aci = "11111111-1111-1111-1111-111111111111";
+        let peer_aci = "22222222-2222-2222-2222-222222222222";
+        let proc = EnvelopeProcessor::new(store.clone(), self_aci.into(), sink.clone());
+
+        let master_key = vec![0x42u8; 32];
+        let group_id = still_signal::directory::group_id_b64_from_master_key([0x42u8; 32]);
+        let group_tid = store
+            .transaction(|conn| {
+                let dao = ChatDao::new(conn);
+                dao.insert_thread(&ThreadRow {
+                    id: 0,
+                    recipient_id: None,
+                    group_id: Some(group_id),
+                    group_master_key: Some(master_key.clone()),
+                    title: Some("Team".into()),
+                    last_message_at: 1000,
+                    snippet: Some("Unread text".into()),
+                    unread: 3,
+                    expire_timer: 0,
+                    group_revision: 1,
+                    can_edit: true,
+                    muted: false,
+                    pinned: false,
+                    blocked: false,
+                    archived: false,
+                })
+            })
+            .unwrap();
+
+        // 1. Incoming group_call_update from a member emits callback, but inserts NO timeline row.
+        let group_gcu = Content {
+            content: Some(content::Content::DataMessage(DataMessage {
+                timestamp: Some(2000),
+                group_v2: Some(still_signal::proto::signalservice::GroupContextV2 {
+                    master_key: Some(master_key.clone()),
+                    revision: Some(1),
+                    group_change: None,
+                }),
+                group_call_update: Some(data_message::GroupCallUpdate {
+                    era_id: Some("era-1".into()),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        proc.process_with_timestamp(&group_gcu, peer_aci, None, Some(2000))
+            .unwrap();
+        assert_eq!(
+            *sink.group_call_updates.lock().unwrap(),
+            vec![(group_tid, Some("era-1".into()))]
+        );
+        store
+            .with_conn(|c| {
+                let dao = ChatDao::new(c);
+                assert!(dao.messages(group_tid, 50)?.is_empty());
+                let t = dao.thread(group_tid)?.unwrap();
+                assert_eq!(t.snippet.as_deref(), Some("Unread text"));
+                assert_eq!(t.unread, 3);
+                Ok(())
+            })
+            .unwrap();
+
+        // 2. Spoofed 1:1 DM group_call_update (group_v2 == None) is ignored completely.
+        let dm_spoof = Content {
+            content: Some(content::Content::DataMessage(DataMessage {
+                timestamp: Some(2100),
+                group_call_update: Some(data_message::GroupCallUpdate {
+                    era_id: Some("spoof".into()),
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        proc.process_with_timestamp(&dm_spoof, peer_aci, None, Some(2100))
+            .unwrap();
+        assert_eq!(sink.group_call_updates.lock().unwrap().len(), 1);
+
+        // 3. Synced Sent group_call_update from a linked device must NOT wipe unread count.
+        let sync_gcu = Content {
+            content: Some(content::Content::SyncMessage(
+                still_signal::proto::signalservice::SyncMessage {
+                    content: Some(sync_message::Content::Sent(sync_message::Sent {
+                        timestamp: Some(2200),
+                        message: Some(DataMessage {
+                            timestamp: Some(2200),
+                            group_v2: Some(still_signal::proto::signalservice::GroupContextV2 {
+                                master_key: Some(master_key),
+                                revision: Some(1),
+                                group_change: None,
+                            }),
+                            group_call_update: Some(data_message::GroupCallUpdate {
+                                era_id: Some("era-1".into()),
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        proc.process_with_timestamp(&sync_gcu, self_aci, None, Some(2200))
+            .unwrap();
+        assert!(sink.read_elsewhere.lock().unwrap().is_empty());
+        store
+            .with_conn(|c| {
+                assert_eq!(ChatDao::new(c).thread(group_tid)?.unwrap().unread, 3);
+                Ok(())
+            })
+            .unwrap();
+
+        // 4. Non-Update CallLinkUpdate.type is ignored.
+        let non_update_cl = Content {
+            content: Some(content::Content::SyncMessage(
+                still_signal::proto::signalservice::SyncMessage {
+                    content: Some(sync_message::Content::CallLinkUpdate(
+                        sync_message::CallLinkUpdate {
+                            root_key: Some(vec![0x55; 16]),
+                            admin_passkey: Some(vec![0x66; 16]),
+                            r#type: Some(1), // legacy/reserved non-Update
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        proc.process_with_timestamp(&non_update_cl, self_aci, None, Some(2300))
+            .unwrap();
+        store
+            .with_conn(|c| {
+                assert!(CallLinkDao::new(c).list_active()?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+
+        drop(proc);
         drop(store);
         cleanup(&path);
     }

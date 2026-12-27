@@ -20,9 +20,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
@@ -40,6 +45,8 @@ import com.mudita.mmd.components.buttons.OutlinedButtonMMD
 import com.mudita.mmd.components.divider.HorizontalDividerMMD
 import com.mudita.mmd.components.switcher.SwitchMMD
 import com.mudita.mmd.components.text.TextMMD
+import com.mudita.mmd.components.text_field.TextFieldDefaultsMMD
+import com.mudita.mmd.components.text_field.TextFieldMMD
 
 /*
  * One design language for every screen, taken from Mudita's Messages app: a heavy rule under
@@ -50,6 +57,15 @@ private fun lineIcon(name: String, draw: PathBuilder.() -> Unit): ImageVector =
     ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
         .path(
             stroke = SolidColor(Color.Black), strokeLineWidth = 1.8f,
+            strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round, pathBuilder = draw,
+        )
+        .build()
+
+private fun filledIcon(name: String, draw: PathBuilder.() -> Unit): ImageVector =
+    ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
+        .path(
+            fill = SolidColor(Color.Black),
+            stroke = SolidColor(Color.Black), strokeLineWidth = 1.4f,
             strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round, pathBuilder = draw,
         )
         .build()
@@ -83,6 +99,69 @@ object Icons {
         arcToRelative(2f, 2f, 0f, false, true, -2f, 2f)
         arcToRelative(15f, 15f, 0f, false, true, -15f, -15f)
         arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
+    }
+    val PhoneFilled = filledIcon("Calls") {
+        moveTo(6f, 3f); lineTo(9f, 3f); lineTo(10.5f, 7.5f); lineTo(8.5f, 9f)
+        arcToRelative(11f, 11f, 0f, false, false, 6.5f, 6.5f)
+        lineTo(16.5f, 13.5f); lineTo(21f, 15f); lineTo(21f, 18f)
+        arcToRelative(2f, 2f, 0f, false, true, -2f, 2f)
+        arcToRelative(15f, 15f, 0f, false, true, -15f, -15f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
+        close()
+    }
+    val PhonePlus = lineIcon("New call") {
+        moveTo(4.5f, 5.5f); lineTo(7.2f, 5.5f); lineTo(8.5f, 9.2f); lineTo(6.8f, 10.6f)
+        arcToRelative(9.5f, 9.5f, 0f, false, false, 6.6f, 6.6f)
+        lineTo(14.8f, 15.5f); lineTo(18.5f, 16.8f); lineTo(18.5f, 19.5f)
+        arcToRelative(1.8f, 1.8f, 0f, false, true, -1.8f, 1.8f)
+        arcToRelative(13.5f, 13.5f, 0f, false, true, -13.5f, -13.5f)
+        arcToRelative(1.8f, 1.8f, 0f, false, true, 1.8f, -1.8f)
+        close()
+        moveTo(17f, 3f); lineTo(17f, 10f)
+        moveTo(13.5f, 6.5f); lineTo(20.5f, 6.5f)
+    }
+    val Chat = lineIcon("Messages") {
+        moveTo(4f, 6f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
+        lineTo(18f, 4f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, 2f)
+        lineTo(20f, 15f)
+        arcToRelative(2f, 2f, 0f, false, true, -2f, 2f)
+        lineTo(9f, 17f)
+        lineTo(4f, 21f)
+        close()
+    }
+    val ChatFilled = filledIcon("Messages") {
+        moveTo(4f, 6f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, -2f)
+        lineTo(18f, 4f)
+        arcToRelative(2f, 2f, 0f, false, true, 2f, 2f)
+        lineTo(20f, 15f)
+        arcToRelative(2f, 2f, 0f, false, true, -2f, 2f)
+        lineTo(9f, 17f)
+        lineTo(4f, 21f)
+        close()
+    }
+    val ChatPlus = lineIcon("New message") {
+        moveTo(12f, 5.5f)
+        lineTo(5.5f, 5.5f)
+        arcToRelative(2f, 2f, 0f, false, false, -2f, 2f)
+        lineTo(3.5f, 20.5f)
+        lineTo(8f, 17.5f)
+        lineTo(17.5f, 17.5f)
+        arcToRelative(2f, 2f, 0f, false, false, 2f, -2f)
+        lineTo(19.5f, 12f)
+        moveTo(17f, 3f); lineTo(17f, 10f)
+        moveTo(13.5f, 6.5f); lineTo(20.5f, 6.5f)
+    }
+    val Link = lineIcon("Call link") {
+        moveTo(10f, 8f); lineTo(7f, 8f)
+        arcToRelative(4f, 4f, 0f, false, false, 0f, 8f)
+        lineTo(10f, 16f)
+        moveTo(14f, 8f); lineTo(17f, 8f)
+        arcToRelative(4f, 4f, 0f, false, true, 0f, 8f)
+        lineTo(14f, 16f)
+        moveTo(8f, 12f); lineTo(16f, 12f)
     }
     val MicOff = lineIcon("Mute") {
         moveTo(9f, 6f); arcToRelative(3f, 3f, 0f, true, true, 6f, 0f); lineTo(15f, 11f); arcToRelative(3f, 3f, 0f, true, true, -6f, 0f); close()
@@ -128,11 +207,23 @@ object Icons {
         moveTo(9f, 6f); arcToRelative(3f, 3f, 0f, true, true, 6f, 0f); lineTo(15f, 11f); arcToRelative(3f, 3f, 0f, true, true, -6f, 0f); close()
         moveTo(6f, 11f); arcToRelative(6f, 6f, 0f, false, false, 12f, 0f); moveTo(12f, 17f); lineTo(12f, 21f)
     }
-    val Play = lineIcon("Play") { moveTo(7f, 5f); lineTo(19f, 12f); lineTo(7f, 19f); close() }
+    val Play = filledIcon("Play") { moveTo(7f, 5f); lineTo(19f, 12f); lineTo(7f, 19f); close() }
+    val Pause = filledIcon("Pause") {
+        moveTo(6.5f, 5.5f); lineTo(10f, 5.5f); lineTo(10f, 18.5f); lineTo(6.5f, 18.5f); close()
+        moveTo(14f, 5.5f); lineTo(17.5f, 5.5f); lineTo(17.5f, 18.5f); lineTo(14f, 18.5f); close()
+    }
     val Stop = lineIcon("Stop") { moveTo(7f, 7f); lineTo(17f, 7f); lineTo(17f, 17f); lineTo(7f, 17f); close() }
+    val Download = lineIcon("Save") {
+        moveTo(12f, 4f); lineTo(12f, 15f)
+        moveTo(7f, 10f); lineTo(12f, 15f); lineTo(17f, 10f)
+        moveTo(5f, 19f); lineTo(19f, 19f)
+    }
     val File = lineIcon("File") { moveTo(6f, 3f); lineTo(14f, 3f); lineTo(18f, 7f); lineTo(18f, 21f); lineTo(6f, 21f); close(); moveTo(14f, 3f); lineTo(14f, 7f); lineTo(18f, 7f) }
     val Reply = lineIcon("Reply") { moveTo(10f, 6f); lineTo(4f, 12f); lineTo(10f, 18f); moveTo(4f, 12f); lineTo(14f, 12f); arcToRelative(6f, 6f, 0f, false, true, 6f, 6f) }
 }
+
+/** Optional fixed top banner (active call or voice player) rendered directly below every [Screen]'s top app bar. */
+val LocalVoicePlayerBar = compositionLocalOf<(@Composable () -> Unit)?> { null }
 
 /** A white full-screen column under the Messages-style bar. */
 @Composable
@@ -142,6 +233,8 @@ fun Screen(
     /** The small line above the title, as "SMS" sits above a name in Messages. */
     label: String? = null,
     onTitle: (() -> Unit)? = null,
+    /** Set false when the screen hosts [LocalVoicePlayerBar] itself (e.g. as an overlay over messages). */
+    showVoiceBar: Boolean = true,
     actions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -160,6 +253,53 @@ fun Screen(
             actions()
         }
         HorizontalDividerMMD()
+        if (showVoiceBar) LocalVoicePlayerBar.current?.invoke()
+        content()
+    }
+}
+
+/** A white full-screen column whose 64dp top app bar hosts a live search input in place of the title. */
+@Composable
+fun SearchBarScreen(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    onBack: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    Column(Modifier.fillMaxSize().background(Color.White)) {
+        Row(
+            Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BarAction(Icons.Back, stringResource(R.string.back), onBack)
+            TextFieldMMD(
+                value = query,
+                onValueChange = onQueryChange,
+                modifier = Modifier.weight(1f).focusRequester(focusRequester),
+                textStyle = MaterialTheme.typography.bodyLarge,
+                singleLine = true,
+                placeholder = {
+                    TextMMD(
+                        placeholder,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                colors = TextFieldDefaultsMMD.colors(
+                    focusedIndicatorColor = Color.White,
+                    unfocusedIndicatorColor = Color.White,
+                ),
+            )
+            if (query.isNotEmpty()) {
+                BarAction(Icons.Close, stringResource(R.string.cancel)) { onQueryChange("") }
+            }
+        }
+        HorizontalDividerMMD()
+        LocalVoicePlayerBar.current?.invoke()
         content()
     }
 }

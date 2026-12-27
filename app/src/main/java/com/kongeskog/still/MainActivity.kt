@@ -12,9 +12,8 @@ import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -23,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,13 +56,33 @@ import com.kongeskog.still.ui.DetailsUi
 import com.kongeskog.still.ui.TimerScreen
 import com.kongeskog.still.ui.RenameScreen
 import com.kongeskog.still.ui.ActiveCallBar
+import com.kongeskog.still.ui.ActiveGroupCallItem
 import com.kongeskog.still.ui.CallAudioKindUi
 import com.kongeskog.still.ui.CallAudioOption
 import com.kongeskog.still.ui.CallAudioScreen
+import com.kongeskog.still.ui.CallLinkDetailsScreen
+import com.kongeskog.still.ui.CallLinkItem
+import com.kongeskog.still.ui.CallLinkLobbyScreen
+import com.kongeskog.still.ui.CallLinkLobbyUi
+import com.kongeskog.still.ui.CallLinksSearchScreen
+import com.kongeskog.still.ui.CallParticipantUi
 import com.kongeskog.still.ui.CallScreen
+import com.kongeskog.still.ui.CallTargetItem
 import com.kongeskog.still.ui.CallUi
+import com.kongeskog.still.ui.CallsHomeScreen
+import com.kongeskog.still.ui.CreateCallLinkScreen
+import com.kongeskog.still.ui.HomeBottomBar
+import com.kongeskog.still.ui.HomeTab
+import com.kongeskog.still.ui.NewCallScreen
+import com.kongeskog.still.ui.PendingApprovalUi
+import com.kongeskog.still.ui.SendCallLinkPickerScreen
 import com.kongeskog.still.bridge.CallAudioKind
 import com.kongeskog.still.bridge.CallAudioRoute
+import com.kongeskog.still.bridge.CallKind
+import com.kongeskog.still.bridge.CallLinkCreateResult
+import com.kongeskog.still.bridge.CallLinkDeleteResult
+import com.kongeskog.still.bridge.CallLinkReadResult
+import com.kongeskog.still.bridge.CallLinks
 import com.kongeskog.still.bridge.CallPhase
 import com.kongeskog.still.bridge.CallRingtones
 import com.kongeskog.still.ui.RingtoneOption
@@ -91,8 +111,10 @@ import com.kongeskog.still.bridge.AttachmentKind
 import com.kongeskog.still.ui.AttachmentItem
 import com.kongeskog.still.ui.AttachmentMedia
 import com.kongeskog.still.ui.AttachmentType
+import com.kongeskog.still.ui.LocalVoicePlayerBar
 import com.kongeskog.still.ui.PhotoScreen
 import com.kongeskog.still.ui.RecordingUi
+import com.kongeskog.still.ui.VoicePlayerBar
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -120,7 +142,7 @@ private sealed interface Nav {
     data object Search : Nav
     data object Archived : Nav
     data object NewGroup : Nav
-    data class Photo(val path: String) : Nav
+    data class Photo(val path: String, val contentType: String, val name: String) : Nav
     data object Contacts : Nav
     data class Settings(val page: SettingsPage) : Nav
     data object Scan : Nav
@@ -128,6 +150,13 @@ private sealed interface Nav {
     data object Checks : Nav
     data object Relink : Nav
     data object MakeMain : Nav
+    data object NewCall : Nav
+    data object CreateCallLink : Nav
+    data object SearchCalls : Nav
+    data class CallLinkDetails(val roomId: String) : Nav
+    data class RenameCallLink(val roomId: String) : Nav
+    data class SendCallLink(val url: String) : Nav
+    data class CallLinkLobby(val url: String) : Nav
 }
 
 class MainActivity : ComponentActivity() {
@@ -138,6 +167,7 @@ class MainActivity : ComponentActivity() {
         takeIntent(intent)
         val client = SignalClient.get(this)
         AttachmentMedia.readBytes = client::readAttachmentBytes
+        AttachmentMedia.probeDurationMs = { path -> probeAudioDurationMs(path, client::readAttachmentBytes) }
         setContent {
             ThemeMMD {
                 CompositionLocalProvider(LocalIndication provides NoIndication) {
@@ -170,9 +200,11 @@ class MainActivity : ComponentActivity() {
     private val requestedCall = mutableStateOf(false)
     /** Set when the Answer button on an incoming-call notification is tapped. */
     private val requestedAnswerCall = mutableStateOf(false)
+    /** Set when a Signal Call Link deep link (`https://signal.link/call/#key=...` or `sgnl://...`) is opened. */
+    private val requestedCallLink = mutableStateOf<String?>(null)
     private var resumed = false
     private val recorder by lazy { VoiceRecorder(this) }
-    private val player = VoicePlayer()
+    private val player by lazy { VoicePlayer(this) }
     /** The conversation a picked photo or file is for; set just before the picker opens. */
     private var attachTo: Long? = null
     /** Optional navigation action (e.g. popping Details) run once a file is picked. */
@@ -301,6 +333,10 @@ class MainActivity : ComponentActivity() {
         if (answerCall) requestedAnswerCall.value = true
         val id = intent?.getLongExtra(SignalClient.EXTRA_THREAD, 0L) ?: 0L
         if (id > 0 && !showCall) requestedThread.value = id
+        val dataUri = intent?.data?.toString()
+        if (dataUri != null && CallLinks.isCallLink(dataUri)) {
+            requestedCallLink.value = dataUri
+        }
     }
 
     override fun onResume() {
@@ -313,12 +349,18 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        // Nothing records or plays once Still is out of sight.
+        // Nothing records or plays once Still is out of sight; voice playback remembers its
+        // position while releasing decrypted audio buffers from memory.
         if (recorder.since.value != null) recorder.cancel()
-        player.stop()
+        player.pauseAndRelease()
         resumed = false
         publishVisible()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        player.stop()
+        super.onDestroy()
     }
 
     /** Tells the client what is on screen, so it does not notify about it. */
@@ -331,12 +373,16 @@ class MainActivity : ComponentActivity() {
         // The connection must outlive the activity; starting here is allowed because we are in the foreground.
         LaunchedEffect(Unit) { ConnectionService.start(this@MainActivity) }
         val stack = remember { mutableStateListOf<Nav>(Nav.Threads) }
+        var homeTab by remember { mutableStateOf(HomeTab.Messages) }
+        val messagesListState = rememberLazyListState()
+        val callsListState = rememberLazyListState()
         val push = { nav: Nav -> stack.add(nav); Unit }
         val pop = { if (stack.size > 1) stack.removeAt(stack.lastIndex); Unit }
         val top = stack.last()
         val requested by requestedThread
         LaunchedEffect(requested) {
             requested?.let {
+                homeTab = HomeTab.Messages
                 stack.clear()
                 stack.addAll(listOf(Nav.Threads, Nav.Chat(it)))
                 requestedThread.value = null
@@ -344,6 +390,7 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(top) { shownThread = (top as? Nav.Chat)?.thread; publishVisible() }
         BackHandler(enabled = stack.size > 1, onBack = pop)
+        BackHandler(enabled = stack.size == 1 && homeTab == HomeTab.Calls) { homeTab = HomeTab.Messages }
         val scope = rememberCoroutineScope()
         // Device linking outlives the settings screen: a scan returns to the list, and the
         // confirmation has to be there when it does.
@@ -355,6 +402,8 @@ class MainActivity : ComponentActivity() {
         // instead of an empty screen followed by a second redraw.
         val threads by remember { client.threads() }.collectAsState(emptyList())
         val archived by remember { client.archivedCount() }.collectAsState(0)
+        val callLinks by remember { client.callLinks() }.collectAsState(emptyList())
+        val groupPeeks by client.groupCallPeeks.collectAsState()
         // The message being replied to, per conversation, survives a visit to another screen.
         var reply by remember { mutableStateOf<Pair<Long, Long>?>(null) }
         var editing by remember { mutableStateOf<Pair<Long, Long>?>(null) }
@@ -365,6 +414,10 @@ class MainActivity : ComponentActivity() {
         val wantCall by requestedCall
         val wantAnswer by requestedAnswerCall
         LaunchedEffect(call.phase) {
+            if (call.phase != CallPhase.Idle) {
+                if (recorder.since.value != null) recorder.cancel()
+                player.pause()
+            }
             if (call.phase == CallPhase.Idle || call.phase == CallPhase.Incoming) {
                 callMinimized = false
                 pickingAudio = false
@@ -383,6 +436,7 @@ class MainActivity : ComponentActivity() {
                 if (call.phase == CallPhase.Incoming) {
                     callMinimized = false
                     pickingAudio = false
+                    player.pause()
                     withMicrophone(client::acceptCall)
                 }
             }
@@ -393,6 +447,30 @@ class MainActivity : ComponentActivity() {
                 pickingAudio = false
             }
         }
+        fun isActiveCallLink(url: String): Boolean {
+            if (call.phase == CallPhase.Idle || call.kind != CallKind.CallLink) return false
+            val targetRoom = CallLinks.roomIdFromUrl(url) ?: return false
+            return targetRoom == call.roomId
+        }
+        fun openCallLink(url: String) {
+            if (isActiveCallLink(url)) {
+                callMinimized = false
+                pickingAudio = false
+            } else {
+                if (call.phase != CallPhase.Idle && call.phase != CallPhase.Incoming) {
+                    callMinimized = true
+                    pickingAudio = false
+                }
+                push(Nav.CallLinkLobby(url))
+            }
+        }
+        val requestedLink by requestedCallLink
+        LaunchedEffect(requestedLink) {
+            requestedLink?.let { url ->
+                openCallLink(url)
+                requestedCallLink.value = null
+            }
+        }
         val showingCallScreen = call.phase != CallPhase.Idle && !callMinimized
         // Only the full-screen call UI may show over the lock screen; minimized messages never may.
         LaunchedEffect(showingCallScreen) {
@@ -400,11 +478,19 @@ class MainActivity : ComponentActivity() {
             setTurnScreenOn(showingCallScreen)
         }
         val callStatus = if (call.phase == CallPhase.Idle) "" else when (call.phase) {
-            CallPhase.Incoming -> getString(R.string.app_incoming_call)
+            CallPhase.Incoming -> getString(
+                if (call.kind == CallKind.Group) R.string.app_incoming_group_call else R.string.app_incoming_call,
+            )
             CallPhase.Calling -> getString(R.string.app_calling)
             CallPhase.Ringing -> getString(R.string.app_ringing)
             CallPhase.Connecting -> getString(R.string.app_connecting)
+            CallPhase.WaitingApproval -> getString(R.string.app_waiting_approval)
             else -> call.connectedAt?.let { elapsed(it) } ?: getString(R.string.app_connected)
+        }
+        val callSubtitle = when (call.kind) {
+            CallKind.Group -> getString(R.string.app_group_call_subtitle)
+            CallKind.CallLink -> getString(R.string.app_call_link_subtitle)
+            CallKind.Direct -> "Signal"
         }
         if (showingCallScreen) {
             val hasMultipleAudio = call.audioRoutes.any { it.kind == CallAudioKind.Bluetooth || it.kind == CallAudioKind.Wired }
@@ -435,8 +521,14 @@ class MainActivity : ComponentActivity() {
                     audioKind = call.audioRoute.kind.toUi(),
                     audioLabel = audioRouteLabel(call.audioRoute),
                     hasMultipleAudio = hasMultipleAudio,
+                    subtitle = callSubtitle,
+                    isMultiParty = call.kind != CallKind.Direct,
+                    isHost = call.isHost,
+                    participants = call.participants.map { CallParticipantUi(it.aci, it.demuxId, it.name, it.audioMuted) },
+                    pendingApprovals = call.pendingApprovals.map { PendingApprovalUi(it.aci, it.name) },
+                    waitingForApproval = call.phase == CallPhase.WaitingApproval,
                 ),
-                onAnswer = { withMicrophone(client::acceptCall) },
+                onAnswer = { player.pause(); withMicrophone(client::acceptCall) },
                 onEnd = client::endCall,
                 onMute = client::setCallMuted,
                 onAudio = {
@@ -444,24 +536,61 @@ class MainActivity : ComponentActivity() {
                     else client.setCallSpeaker(call.audioRoute.kind != CallAudioKind.Speaker)
                 },
                 onMinimize = minimize,
+                onApproveUser = client::approveCallLinkUser,
+                onDenyUser = client::denyCallLinkUser,
+                onRemoveParticipant = if (call.isHost) client::removeCallLinkClient else null,
             )
             return
         }
 
-        Column(Modifier.fillMaxSize()) {
-            if (call.phase != CallPhase.Idle) {
-                ActiveCallBar(
-                    name = call.name,
-                    status = callStatus,
-                    onReturn = { callMinimized = false; pickingAudio = false },
-                )
+        val voicePlayback = player.state.value
+        val activeVoice = voicePlayback.active
+        val topBanner: (@Composable () -> Unit)? = when {
+            call.phase != CallPhase.Idle -> {
+                val barStatus = if (call.isHost && call.pendingApprovals.isNotEmpty()) {
+                    "${getString(R.string.app_pending_count, call.pendingApprovals.size)} · $callStatus"
+                } else {
+                    callStatus
+                }
+                {
+                    ActiveCallBar(
+                        name = call.name,
+                        status = barStatus,
+                        onReturn = { callMinimized = false; pickingAudio = false },
+                    )
+                }
             }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            activeVoice != null -> {
+                {
+                    val activeProgress = voicePlayback.progress[activeVoice.attachmentId]
+                    VoicePlayerBar(
+                        title = activeVoice.title,
+                        positionMs = activeProgress?.positionMs ?: 0,
+                        durationMs = activeProgress?.durationMs ?: AttachmentMedia.cachedDurationMs(activeVoice.path) ?: 0,
+                        playing = voicePlayback.playingId == activeVoice.attachmentId,
+                        speed = voicePlayback.speed,
+                        onTogglePlay = { player.toggleActive(lifecycleScope, client::readAttachmentBytes) },
+                        onSpeed = player::cycleSpeed,
+                        onDismiss = player::dismissBar,
+                        onOpen = {
+                            if ((top as? Nav.Chat)?.thread != activeVoice.threadId) {
+                                stack.clear()
+                                stack.addAll(listOf(Nav.Threads, Nav.Chat(activeVoice.threadId)))
+                            }
+                        },
+                    )
+                }
+            }
+            else -> null
+        }
+
+        Box(Modifier.fillMaxSize()) {
+            CompositionLocalProvider(LocalVoicePlayerBar provides topBanner) {
         when (top) {
             Nav.Archived -> {
                 val archivedThreads by remember { client.threads(archived = true) }.collectAsState(lastArchived)
                 if (archivedThreads != null) lastArchived = archivedThreads
-                val list = archivedThreads ?: return
+                val list = archivedThreads ?: return@CompositionLocalProvider
                 val archivedItems = remember(list) {
                     list.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
                 }
@@ -473,7 +602,7 @@ class MainActivity : ComponentActivity() {
             Nav.NewGroup -> {
                 val contacts by remember { client.contacts() }.collectAsState(lastContacts)
                 if (contacts != null) lastContacts = contacts
-                val list = contacts ?: return
+                val list = contacts ?: return@CompositionLocalProvider
                 val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
                 var busy by remember { mutableStateOf(false) }
                 NewGroupScreen(contactItems, busy, onBack = pop) { name, members ->
@@ -507,35 +636,85 @@ class MainActivity : ComponentActivity() {
                         else -> shownConnection = connection
                     }
                 }
-                val threadItems = remember(threads) {
-                    threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                // A connection problem matters most, then a running import, then a build that is getting old.
+                val statusText = shownConnection?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue }
+                val statusClick: (() -> Unit)? = if (shownConnection == "Signed out by Signal. Link again.") ({ push(Nav.Relink) }) else null
+                val bottomBar: @Composable () -> Unit = { HomeBottomBar(homeTab) { homeTab = it } }
+
+                if (homeTab == HomeTab.Messages) {
+                    val threadItems = remember(threads) {
+                        threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                    }
+                    ConversationListScreen(
+                        archived = archived, onArchived = { push(Nav.Archived) },
+                        threads = threadItems,
+                        status = statusText,
+                        onOpen = { push(Nav.Chat(it)) },
+                        onNew = { push(Nav.Contacts) },
+                        onSettings = { push(Nav.Settings(SettingsPage.Main)) },
+                        onSearch = { push(Nav.Search) },
+                        onStatusClick = statusClick,
+                        listState = messagesListState,
+                        bottomBar = bottomBar,
+                    )
+                } else {
+                    LaunchedEffect(Unit) { client.refreshCallLinksFromStorage() }
+                    val linkItems = remember(callLinks) {
+                        callLinks.map {
+                            CallLinkItem(
+                                roomId = it.roomId,
+                                name = it.name,
+                                url = it.url,
+                                requireApproval = it.requireApproval,
+                                isAdmin = it.isAdmin,
+                                revoked = it.revoked,
+                            )
+                        }
+                    }
+                    val activeGroupCalls = remember(threads, groupPeeks) {
+                        threads.filter { it.isGroup && !it.blocked }.mapNotNull { t ->
+                            val count = groupPeeks[t.id]?.activeCount ?: 0
+                            if (count > 0) ActiveGroupCallItem(t.id, t.title, count) else null
+                        }
+                    }
+                    CallsHomeScreen(
+                        links = linkItems,
+                        activeGroupCalls = activeGroupCalls,
+                        inCall = call.phase != CallPhase.Idle,
+                        status = statusText,
+                        onStatusClick = statusClick,
+                        onSearch = { push(Nav.SearchCalls) },
+                        onSettings = { push(Nav.Settings(SettingsPage.Main)) },
+                        onNewCall = { push(Nav.NewCall) },
+                        onCreateLink = { push(Nav.CreateCallLink) },
+                        onSelectLink = { push(Nav.CallLinkDetails(it)) },
+                        onJoinGroupCall = { tid ->
+                            player.pause()
+                            withMicrophone { client.joinGroupCall(tid) }
+                        },
+                        listState = callsListState,
+                        bottomBar = bottomBar,
+                    )
                 }
-                ConversationListScreen(
-                    archived = archived, onArchived = { push(Nav.Archived) },
-                    threads = threadItems,
-                    // A connection problem matters most, then a running import, then a build that is getting old.
-                    status = shownConnection?.let(::connectionText) ?: history ?: getString(R.string.app_update_due).takeIf { client.updateDue },
-                    onOpen = { push(Nav.Chat(it)) },
-                    onNew = { push(Nav.Contacts) },
-                    onSettings = { push(Nav.Settings(SettingsPage.Main)) },
-                    onSearch = { push(Nav.Search) },
-                    onStatusClick = if (shownConnection == "Signed out by Signal. Link again.") ({ push(Nav.Relink) }) else null,
+            }
+            is Nav.Chat -> key(top.thread) {
+                Conversation(
+                    client, top.thread, settings,
+                    initialThread = threads.firstOrNull { it.id == top.thread },
+                    inCall = call.phase != CallPhase.Idle,
+                    activeCallRoomId = call.roomId.takeIf { call.phase != CallPhase.Idle && call.kind == CallKind.CallLink },
+                    replyTo = reply?.takeIf { it.first == top.thread }?.second,
+                    onReplyDone = { reply = null },
+                    editing = editing?.takeIf { it.first == top.thread }?.second,
+                    onEditDone = { editing = null },
+                    onBack = pop,
+                    onDetails = { push(Nav.Details(top.thread)) },
+                    onMessage = { push(Nav.Message(top.thread, it)) },
+                    onPhoto = { path, contentType, name -> push(Nav.Photo(path, contentType, name)) },
+                    onOpenCallLink = ::openCallLink,
                 )
             }
-            is Nav.Chat -> Conversation(
-                client, top.thread, settings,
-                initialThread = threads.firstOrNull { it.id == top.thread },
-                inCall = call.phase != CallPhase.Idle,
-                replyTo = reply?.takeIf { it.first == top.thread }?.second,
-                onReplyDone = { reply = null },
-                editing = editing?.takeIf { it.first == top.thread }?.second,
-                onEditDone = { editing = null },
-                onBack = pop,
-                onDetails = { push(Nav.Details(top.thread)) },
-                onMessage = { push(Nav.Message(top.thread, it)) },
-                onPhoto = { push(Nav.Photo(it)) },
-            )
-            is Nav.Photo -> PhotoScreen(top.path, onBack = pop)
+            is Nav.Photo -> PhotoPage(client, top, onBack = pop)
             is Nav.Message -> MessagePage(
                 client, top, settings, onBack = pop,
                 onReply = { editing = null; reply = top.thread to top.message; pop() },
@@ -565,7 +744,7 @@ class MainActivity : ComponentActivity() {
             is Nav.AddMember -> {
                 val contacts by remember { client.contacts() }.collectAsState(lastContacts)
                 if (contacts != null) lastContacts = contacts
-                val list = contacts ?: return
+                val list = contacts ?: return@CompositionLocalProvider
                 val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
                 ContactsScreen(contactItems, onBack = pop, title = getString(R.string.app_add_member)) { id ->
                     client.addMember(top.thread, id)
@@ -580,14 +759,23 @@ class MainActivity : ComponentActivity() {
             Nav.Search -> {
                 var results by remember { mutableStateOf(emptyList<SearchItem>()) }
                 var searchJob by remember { mutableStateOf<Job?>(null) }
+                val threadItems = remember(threads) {
+                    threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                }
                 SearchScreen(
-                    results, onBack = pop,
+                    threads = threadItems,
+                    results = results,
+                    onBack = pop,
                     onQuery = { query ->
                         searchJob?.cancel()
-                        searchJob = scope.launch {
-                            results = runCatching {
-                                client.search(query).map { SearchItem(it.messageId, it.threadId, it.title, it.body, shortTime(it.time)) }
-                            }.getOrDefault(emptyList())
+                        if (query.isBlank()) {
+                            results = emptyList()
+                        } else {
+                            searchJob = scope.launch {
+                                results = runCatching {
+                                    client.search(query).map { SearchItem(it.messageId, it.threadId, it.title, it.body, shortTime(it.time)) }
+                                }.getOrDefault(emptyList())
+                            }
                         }
                     },
                     onOpen = { push(Nav.Chat(it)) },
@@ -612,7 +800,7 @@ class MainActivity : ComponentActivity() {
             Nav.Contacts -> {
                 val contacts by remember { client.contacts() }.collectAsState(lastContacts)
                 if (contacts != null) lastContacts = contacts
-                val list = contacts ?: return
+                val list = contacts ?: return@CompositionLocalProvider
                 val contactItems = remember(list) { list.map { ContactItem(it.id, it.name, it.number) } }
                 ContactsScreen(
                     contactItems,
@@ -731,6 +919,242 @@ class MainActivity : ComponentActivity() {
                     },
                 )
             }
+            Nav.NewCall -> {
+                val contacts by remember { client.contacts() }.collectAsState(lastContacts)
+                if (contacts != null) lastContacts = contacts
+                val list = contacts ?: return@CompositionLocalProvider
+                val groupLabel = getString(com.kongeskog.still.ui.R.string.group_label)
+                val targets = remember(list, threads, groupLabel) {
+                    val contactTargets = list.map { CallTargetItem(it.id, isGroup = false, name = it.name, detail = it.number) }
+                    val groupTargets = threads.filter { it.isGroup && !it.blocked }.map {
+                        CallTargetItem(it.id, isGroup = true, name = it.title, detail = groupLabel)
+                    }
+                    (contactTargets + groupTargets).sortedBy { it.name.lowercase() }
+                }
+                NewCallScreen(
+                    targets = targets,
+                    inCall = call.phase != CallPhase.Idle,
+                    onBack = pop,
+                ) { target ->
+                    if (target.isGroup) {
+                        pop()
+                        player.pause()
+                        withMicrophone { client.startGroupCall(target.id, ringIfEmpty = true) }
+                    } else {
+                        scope.launch {
+                            val thread = runCatching { client.threadWith(target.id) }.getOrNull() ?: return@launch
+                            pop()
+                            player.pause()
+                            withMicrophone {
+                                ConnectionService.start(this@MainActivity)
+                                client.startCall(thread)
+                            }
+                        }
+                    }
+                }
+            }
+            Nav.CreateCallLink -> {
+                var busy by remember { mutableStateOf(false) }
+                var error by remember { mutableStateOf<String?>(null) }
+                CreateCallLinkScreen(busy, error, onBack = pop) { name, requireApproval ->
+                    busy = true
+                    error = null
+                    scope.launch {
+                        when (val res = client.createCallLink(name, requireApproval)) {
+                            is CallLinkCreateResult.Created -> {
+                                busy = false
+                                pop()
+                                push(Nav.CallLinkDetails(res.link.roomId))
+                            }
+                            is CallLinkCreateResult.Failed -> {
+                                busy = false
+                                error = getString(com.kongeskog.still.ui.R.string.call_link_create_failed)
+                            }
+                        }
+                    }
+                }
+            }
+            Nav.SearchCalls -> {
+                val linkItems = remember(callLinks) {
+                    callLinks.map {
+                        CallLinkItem(
+                            roomId = it.roomId,
+                            name = it.name,
+                            url = it.url,
+                            requireApproval = it.requireApproval,
+                            isAdmin = it.isAdmin,
+                            revoked = it.revoked,
+                        )
+                    }
+                }
+                CallLinksSearchScreen(
+                    links = linkItems,
+                    onBack = pop,
+                    onSelectLink = { push(Nav.CallLinkDetails(it)) },
+                )
+            }
+            is Nav.CallLinkDetails -> {
+                LaunchedEffect(top.roomId) { runCatching { client.refreshCallLink(top.roomId) } }
+                val link by remember(top.roomId) { client.callLink(top.roomId) }.collectAsState(null)
+                var busy by remember(top.roomId) { mutableStateOf(false) }
+                var copied by remember(top.roomId) { mutableStateOf(false) }
+                var error by remember(top.roomId) { mutableStateOf<String?>(null) }
+                val current = link
+                if (current == null) {
+                    LaunchedEffect(top.roomId) { delay(300); if (link == null) pop() }
+                } else {
+                    val inThisCall = call.phase != CallPhase.Idle && call.kind == CallKind.CallLink && call.roomId == current.roomId
+                    CallLinkDetailsScreen(
+                        link = CallLinkItem(
+                            roomId = current.roomId,
+                            name = current.name,
+                            url = current.url,
+                            requireApproval = current.requireApproval,
+                            isAdmin = current.isAdmin,
+                            revoked = current.revoked,
+                        ),
+                        inCall = call.phase != CallPhase.Idle,
+                        inThisCall = inThisCall,
+                        busy = busy,
+                        copied = copied,
+                        error = error,
+                        onBack = pop,
+                        onJoin = {
+                            if (inThisCall) {
+                                callMinimized = false
+                                pickingAudio = false
+                            } else {
+                                withMicrophone {
+                                    client.joinCallLink(current.rootKeyBytes, current.adminPasskey, current.name)
+                                }
+                            }
+                        },
+                        onCopy = {
+                            getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("Signal call link", current.url))
+                            copied = true
+                        },
+                        onSendToChat = { push(Nav.SendCallLink(current.url)) },
+                        onRename = { push(Nav.RenameCallLink(current.roomId)) },
+                        onRequireApprovalChange = { required ->
+                            busy = true
+                            error = null
+                            scope.launch {
+                                val ok = client.updateCallLinkRestrictions(current.roomId, required)
+                                busy = false
+                                if (!ok) error = getString(com.kongeskog.still.ui.R.string.call_link_update_failed)
+                            }
+                        },
+                        onDelete = {
+                            busy = true
+                            error = null
+                            scope.launch {
+                                when (client.deleteCallLink(current.roomId)) {
+                                    CallLinkDeleteResult.Deleted -> {
+                                        busy = false
+                                        pop()
+                                    }
+                                    CallLinkDeleteResult.InUse -> {
+                                        busy = false
+                                        error = getString(com.kongeskog.still.ui.R.string.link_in_use)
+                                    }
+                                    is CallLinkDeleteResult.Failed -> {
+                                        busy = false
+                                        error = getString(com.kongeskog.still.ui.R.string.call_link_delete_failed)
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+            is Nav.RenameCallLink -> {
+                val link by remember(top.roomId) { client.callLink(top.roomId) }.collectAsState(null)
+                var busy by remember(top.roomId) { mutableStateOf(false) }
+                var error by remember(top.roomId) { mutableStateOf<String?>(null) }
+                link?.let { current ->
+                    RenameScreen(
+                        title = getString(R.string.app_call_name),
+                        current = current.name,
+                        onBack = pop,
+                        maxLength = 64,
+                        busy = busy,
+                        error = error,
+                        allowBlank = true,
+                    ) { newName ->
+                        if (busy) return@RenameScreen
+                        busy = true
+                        error = null
+                        scope.launch {
+                            val ok = client.updateCallLinkName(current.roomId, newName)
+                            busy = false
+                            if (ok) pop()
+                            else error = getString(com.kongeskog.still.ui.R.string.call_link_update_failed)
+                        }
+                    }
+                }
+            }
+            is Nav.SendCallLink -> {
+                val threadItems = remember(threads) {
+                    threads.map { ThreadItem(it.id, it.title, it.snippet, if (it.time > 0) shortTime(it.time) else "", it.unread) }
+                }
+                SendCallLinkPickerScreen(threadItems, onBack = pop) { threadId ->
+                    client.enqueueText(threadId, top.url)
+                    homeTab = HomeTab.Messages
+                    stack.clear()
+                    stack.addAll(listOf(Nav.Threads, Nav.Chat(threadId)))
+                }
+            }
+            is Nav.CallLinkLobby -> {
+                var retryKey by remember(top.url) { mutableIntStateOf(0) }
+                var lobbyResult by remember(top.url, retryKey) { mutableStateOf<CallLinkReadResult?>(null) }
+                LaunchedEffect(top.url, retryKey) {
+                    lobbyResult = client.readCallLink(top.url)
+                }
+                val lobbyUi = when (val res = lobbyResult) {
+                    null -> CallLinkLobbyUi.Loading
+                    is CallLinkReadResult.Ready -> CallLinkLobbyUi.Ready(
+                        name = res.name,
+                        requireApproval = res.requireApproval,
+                        activeCount = res.activeCount,
+                        url = res.url,
+                        isAdmin = res.adminPasskey != null,
+                    )
+                    CallLinkReadResult.Invalid -> CallLinkLobbyUi.Error(
+                        getString(com.kongeskog.still.ui.R.string.link_invalid),
+                        retryable = false,
+                    )
+                    CallLinkReadResult.Revoked -> CallLinkLobbyUi.Error(
+                        getString(com.kongeskog.still.ui.R.string.link_revoked),
+                        retryable = false,
+                    )
+                    is CallLinkReadResult.Failed -> CallLinkLobbyUi.Error(
+                        getString(com.kongeskog.still.ui.R.string.link_could_not_be_opened),
+                        retryable = true,
+                    )
+                }
+                val inThisCall = isActiveCallLink(top.url)
+                CallLinkLobbyScreen(
+                    state = lobbyUi,
+                    inCall = call.phase != CallPhase.Idle,
+                    inThisCall = inThisCall,
+                    onBack = pop,
+                    onJoin = {
+                        if (inThisCall) {
+                            callMinimized = false
+                            pickingAudio = false
+                            pop()
+                        } else {
+                            val ready = lobbyResult as? CallLinkReadResult.Ready ?: return@CallLinkLobbyScreen
+                            withMicrophone {
+                                client.joinCallLink(ready.rootKeyBytes, ready.adminPasskey, ready.name)
+                                pop()
+                            }
+                        }
+                    },
+                    onRetry = { retryKey++ },
+                )
+            }
         }
             }
         }
@@ -760,8 +1184,10 @@ class MainActivity : ComponentActivity() {
         client: SignalClient, id: Long, settings: Settings,
         initialThread: com.kongeskog.still.bridge.ThreadSummary? = null,
         inCall: Boolean = false,
+        activeCallRoomId: String? = null,
         replyTo: Long?, onReplyDone: () -> Unit, editing: Long?, onEditDone: () -> Unit,
-        onBack: () -> Unit, onDetails: () -> Unit, onMessage: (Long) -> Unit, onPhoto: (String) -> Unit,
+        onBack: () -> Unit, onDetails: () -> Unit, onMessage: (Long) -> Unit, onPhoto: (String, String, String) -> Unit,
+        onOpenCallLink: (String) -> Unit,
     ) {
         // Start from what was last shown for this conversation: single e-ink frame on the way in,
         // on the way back from another screen, or when loading earlier messages.
@@ -771,8 +1197,13 @@ class MainActivity : ComponentActivity() {
         thread?.let { lastThread[id] = it }
         loadedMessages?.let { lastMessages[id] = it }
         val typing by client.typing.collectAsState()
+        val groupPeeks by client.groupCallPeeks.collectAsState()
         val current = thread ?: return
         val messages = loadedMessages ?: return
+        LaunchedEffect(id, current.isGroup) {
+            if (current.isGroup) client.peekGroupCall(id)
+        }
+        val activeGroupCallCount = if (current.isGroup && !inCall) (groupPeeks[id]?.activeCount ?: 0) else 0
         // Opening a conversation with unread messages, or receiving into the open one, marks it read.
         val latestId = messages.lastOrNull()?.id
         val unread = current.unread
@@ -787,7 +1218,7 @@ class MainActivity : ComponentActivity() {
         ConversationScreen(
             title = current.title,
             label = label,
-            messages = remember(messages, current.isGroup) {
+            messages = remember(messages, current.isGroup, activeCallRoomId) {
                 val burstWindowMs = 3 * 60_000L
                 fun sameBurst(a: com.kongeskog.still.bridge.ChatMessage, b: com.kongeskog.still.bridge.ChatMessage): Boolean {
                     if (a.isEvent || b.isEvent) return false
@@ -818,6 +1249,10 @@ class MainActivity : ComponentActivity() {
                     val groupedWithNext = i + 1 < messages.size && sameBurst(m, messages[i + 1])
                     val failed = m.outgoing && m.status == MessageStatus.Failed
                     val showFooter = !groupedWithNext || failed || m.edited
+                    val callLinkUrl = CallLinks.findInText(m.body)
+                    val callLinkActive = callLinkUrl != null &&
+                        activeCallRoomId != null &&
+                        CallLinks.roomIdFromUrl(callLinkUrl) == activeCallRoomId
                     items += BubbleItem(
                         m.id, m.outgoing, m.sender, m.body,
                         footer = when {
@@ -836,6 +1271,8 @@ class MainActivity : ComponentActivity() {
                         },
                         groupedWithPrev = groupedWithPrev,
                         groupedWithNext = groupedWithNext,
+                        callLinkUrl = callLinkUrl,
+                        callLinkActive = callLinkActive,
                     )
                 }
                 items
@@ -843,15 +1280,21 @@ class MainActivity : ComponentActivity() {
             editing = editing?.let { target -> messages.firstOrNull { it.id == target } }?.body,
             onCancelEdit = onEditDone,
             onLoadEarlier = if (messages.size >= limit) { { limit += PAGE } } else null,
-            playing = player.playing.value,
+            voicePlayback = player.state.value,
+            onVoiceSpeed = player::cycleSpeed,
+            onVoiceSeek = player::seek,
             onAttachment = { attachmentId ->
-                val file = messages.firstNotNullOfOrNull { m -> m.attachments.firstOrNull { it.id == attachmentId } }
+                val owner = messages.firstOrNull { m -> m.attachments.any { it.id == attachmentId } }
+                val file = owner?.attachments?.firstOrNull { it.id == attachmentId }
                 val path = file?.path
                 when {
                     file == null -> Unit
                     path == null -> client.download(attachmentId)
-                    file.kind == AttachmentKind.Photo -> onPhoto(path)
-                    file.kind == AttachmentKind.Voice -> player.toggle(lifecycleScope, attachmentId, path, client::readAttachmentBytes)
+                    file.kind == AttachmentKind.Photo -> onPhoto(path, file.contentType, file.name)
+                    file.kind == AttachmentKind.Voice -> {
+                        val voiceTitle = if (owner.outgoing) current.title else (owner.sender ?: current.title)
+                        player.toggle(lifecycleScope, attachmentId, id, voiceTitle, path, client::readAttachmentBytes)
+                    }
                     else -> lifecycleScope.launch {
                         val ephemeral = path.endsWith(".stla")
                         val target = if (ephemeral) {
@@ -866,11 +1309,26 @@ class MainActivity : ComponentActivity() {
             onAttach = { pickPhoto(id) },
             recording = recorder.since.value?.let { RecordingUi(elapsed(it)) },
             onRecord = {
+                player.pause()
                 if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) recorder.start()
                 else microphone.launch(Manifest.permission.RECORD_AUDIO)
             },
             onRecordCancel = recorder::cancel,
-            onCall = if (!current.isGroup && !current.isSelf && !inCall) { { withMicrophone { ConnectionService.start(this); client.startCall(id) } } } else null,
+            onCall = if (!current.isSelf && !inCall) {
+                {
+                    player.pause()
+                    withMicrophone {
+                        ConnectionService.start(this)
+                        if (current.isGroup) client.startGroupCall(id, ringIfEmpty = true)
+                        else client.startCall(id)
+                    }
+                }
+            } else null,
+            activeGroupCallCount = activeGroupCallCount,
+            onJoinGroupCall = if (current.isGroup && !inCall && activeGroupCallCount > 0) {
+                { player.pause(); withMicrophone { client.joinGroupCall(id) } }
+            } else null,
+            onOpenCallLink = onOpenCallLink,
             conversationKey = id,
             onRecordSend = {
                 recorder.finish()?.let { file -> client.enqueueFile(id, file.path, "audio/aac", null, voiceNote = true) }
@@ -923,9 +1381,45 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun PhotoPage(client: SignalClient, nav: Nav.Photo, onBack: () -> Unit) {
+        var saving by remember(nav.path) { mutableStateOf(false) }
+        var saved by remember(nav.path) { mutableStateOf(false) }
+        var saveStatus by remember(nav.path) { mutableStateOf<String?>(null) }
+        PhotoScreen(
+            path = nav.path,
+            onBack = onBack,
+            saveStatus = saveStatus,
+            saved = saved,
+            onSave = {
+                if (saving || saved) return@PhotoScreen
+                saving = true
+                saveStatus = getString(R.string.app_saving)
+                lifecycleScope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        saveImageToGallery(
+                            context = this@MainActivity,
+                            path = nav.path,
+                            contentType = nav.contentType,
+                            fileName = nav.name,
+                            readBytes = client::readAttachmentBytes,
+                        )
+                    }
+                    saving = false
+                    saved = ok
+                    saveStatus = getString(if (ok) R.string.app_photo_saved else R.string.app_photo_save_failed)
+                }
+            },
+        )
+    }
+
+    @Composable
     private fun MessagePage(client: SignalClient, nav: Nav.Message, settings: Settings, onBack: () -> Unit, onReply: () -> Unit, onEdit: () -> Unit) {
         var loaded by remember(nav.message) { mutableStateOf(false) }
         var message by remember(nav.message) { mutableStateOf<com.kongeskog.still.bridge.ChatMessage?>(null) }
+        var downloading by remember(nav.message) { mutableStateOf(false) }
+        var saving by remember(nav.message) { mutableStateOf(false) }
+        var saved by remember(nav.message) { mutableStateOf(false) }
+        var saveStatus by remember(nav.message) { mutableStateOf<String?>(null) }
         LaunchedEffect(nav.message) {
             client.message(nav.message).collect {
                 message = it
@@ -937,6 +1431,31 @@ class MainActivity : ComponentActivity() {
         if (current == null) {
             if (loaded) LaunchedEffect(Unit) { onBack() }
             return
+        }
+        val downloaded = remember(current.attachments) {
+            current.attachments.filter { it.path != null }
+        }
+        val pending = remember(current.attachments) {
+            current.attachments.filter { it.path == null }
+        }
+        LaunchedEffect(downloaded.size, pending.size) {
+            if (downloading && downloaded.isNotEmpty() && pending.isEmpty()) {
+                downloading = false
+                if (!saving && !saved) saveStatus = null
+            }
+        }
+        val allPhotos = downloaded.isNotEmpty() && downloaded.all { it.kind == AttachmentKind.Photo }
+        val singleVoice = downloaded.size == 1 && downloaded[0].kind == AttachmentKind.Voice
+        val saveLabel = when {
+            downloaded.isNotEmpty() && allPhotos ->
+                if (downloaded.size > 1) getString(com.kongeskog.still.ui.R.string.save_photos, downloaded.size)
+                else getString(com.kongeskog.still.ui.R.string.save_photo)
+            singleVoice -> getString(com.kongeskog.still.ui.R.string.save_voice_note)
+            downloaded.isNotEmpty() ->
+                if (downloaded.size > 1) getString(com.kongeskog.still.ui.R.string.save_files, downloaded.size)
+                else getString(com.kongeskog.still.ui.R.string.save_file)
+            pending.isNotEmpty() -> getString(com.kongeskog.still.ui.R.string.download)
+            else -> null
         }
         val status = when (current.status) {
             MessageStatus.Sending -> getString(R.string.app_sending)
@@ -953,6 +1472,9 @@ class MainActivity : ComponentActivity() {
                 canEdit = current.outgoing && current.body.isNotEmpty() && current.attachments.isEmpty() && current.status != MessageStatus.Failed &&
                     System.currentTimeMillis() - current.sentAt < DateUtils.DAY_IN_MILLIS,
                 canCopy = current.body.isNotEmpty(),
+                saveLabel = saveLabel,
+                saveStatus = saveStatus,
+                saved = saved,
             ),
             onBack = onBack,
             onReact = { emoji -> client.react(current.id, emoji); onBack() },
@@ -964,6 +1486,71 @@ class MainActivity : ComponentActivity() {
             },
             onDeleteForMe = { client.deleteForMe(current.id); onBack() },
             onDeleteForEveryone = { client.deleteForEveryone(current.id); onBack() },
+            onSaveAttachment = {
+                if (downloaded.isEmpty() && pending.isNotEmpty()) {
+                    if (downloading) return@MessageScreen
+                    downloading = true
+                    saveStatus = getString(R.string.app_downloading)
+                    pending.forEach { client.download(it.id) }
+                    return@MessageScreen
+                }
+                if (saving || saved || downloaded.isEmpty()) return@MessageScreen
+                saving = true
+                saveStatus = getString(R.string.app_saving)
+                val toSave = downloaded.toList()
+                val onlyPhotos = allPhotos
+                val isSingleVoice = singleVoice
+                lifecycleScope.launch {
+                    val savedCount = withContext(Dispatchers.IO) {
+                        var count = 0
+                        toSave.forEachIndexed { idx, att ->
+                            val path = att.path ?: return@forEachIndexed
+                            val suffix = if (toSave.size > 1) idx + 1 else null
+                            val ok = when (att.kind) {
+                                AttachmentKind.Photo -> saveImageToGallery(
+                                    context = this@MainActivity,
+                                    path = path,
+                                    contentType = att.contentType,
+                                    fileName = att.name,
+                                    readBytes = client::readAttachmentBytes,
+                                    indexSuffix = suffix,
+                                )
+                                AttachmentKind.Voice -> saveAttachmentToDownloads(
+                                    context = this@MainActivity,
+                                    path = path,
+                                    contentType = att.contentType,
+                                    fileName = att.name,
+                                    voiceNote = true,
+                                    readBytes = client::readAttachmentBytes,
+                                    indexSuffix = suffix,
+                                )
+                                AttachmentKind.File -> saveAttachmentToDownloads(
+                                    context = this@MainActivity,
+                                    path = path,
+                                    contentType = att.contentType,
+                                    fileName = att.name,
+                                    voiceNote = false,
+                                    readBytes = client::readAttachmentBytes,
+                                    indexSuffix = suffix,
+                                )
+                            }
+                            if (ok) count++
+                        }
+                        count
+                    }
+                    saving = false
+                    saved = savedCount == toSave.size && savedCount > 0
+                    saveStatus = when {
+                        savedCount == 0 && onlyPhotos -> getString(R.string.app_photo_save_failed)
+                        savedCount == 0 && isSingleVoice -> getString(R.string.app_voice_save_failed)
+                        savedCount == 0 -> getString(R.string.app_file_save_failed)
+                        onlyPhotos && savedCount == 1 && toSave.size == 1 -> getString(R.string.app_photo_saved)
+                        onlyPhotos -> getString(R.string.app_photos_saved, savedCount)
+                        savedCount == 1 && toSave.size == 1 -> getString(R.string.app_file_saved)
+                        else -> getString(R.string.app_files_saved, savedCount)
+                    }
+                }
+            },
         )
     }
 

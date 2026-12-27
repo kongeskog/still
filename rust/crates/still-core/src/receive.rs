@@ -430,11 +430,20 @@ impl ReceiveLoop {
             );
         }
 
-        if let Some(content::Content::SyncMessage(sync)) = content.content.as_ref()
-            && let Some(sync_message::Content::Contacts(contacts)) = sync.content.as_ref()
-            && let Some(blob) = contacts.blob.as_ref()
-        {
-            self.events.on_contacts_sync(blob.encode_to_vec());
+        if let Some(content::Content::SyncMessage(sync)) = content.content.as_ref() {
+            match sync.content.as_ref() {
+                Some(sync_message::Content::Contacts(contacts)) => {
+                    if let Some(blob) = contacts.blob.as_ref() {
+                        self.events.on_contacts_sync(blob.encode_to_vec());
+                    }
+                }
+                Some(sync_message::Content::FetchLatest(fetch))
+                    if fetch.r#type() == sync_message::fetch_latest::Type::StorageManifest =>
+                {
+                    self.events.on_storage_manifest_changed();
+                }
+                _ => {}
+            }
         }
 
         if let Some(content::Content::TypingMessage(tm)) = content.content.as_ref() {

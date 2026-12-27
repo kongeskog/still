@@ -1,7 +1,8 @@
-//! Read-only Storage Service, Profile decryption/fetch, and Groups v2 ZK auth & decryption.
+//! Read-only Storage Service, Profile decryption/fetch, and Groups v2 ZK auth.
 //!
 //! Mirrors Kotlin `Names.kt` (`StorageServiceApi`, `ProfileCipher`, `GroupsV2Api`).
-//! Storage Service is strictly **read-only** by design.
+//! Storage Service access is strictly read-only so Still never mutates a live account's
+//! remote manifest.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,6 +22,7 @@ use sha2::Sha256;
 use signal_crypto::{Aes256GcmDecryption, Aes256GcmEncryption};
 use zeroize::Zeroizing;
 use zkgroup::auth::AuthCredentialWithPniResponse;
+use zkgroup::call_links::CallLinkAuthCredentialResponse;
 use zkgroup::groups::{GroupMasterKey, GroupSecretParams};
 use zkgroup::profiles::{
     ExpiringProfileKeyCredential, ExpiringProfileKeyCredentialResponse, ProfileKey,
@@ -39,6 +41,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 const GCM_IV_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
+/// Maximum number of keys per `PUT /v1/storage/read` request (matches Signal `StorageServiceService`).
+const STORAGE_READ_MAX_ITEMS: usize = 1000;
 
 // --- Shared AES-256-GCM (12B IV + ciphertext + 16B tag) helper matching SignalStorageCipher & ProfileCipher ---
 
@@ -210,6 +214,24 @@ pub async fn read_storage_records(
     record_ikm: Option<&[u8]>,
     raw_keys: Vec<Vec<u8>>,
 ) -> Result<Vec<StorageRecord>> {
+    Ok(
+        read_storage_records_with_keys(transport, auth_header, storage_key, record_ikm, raw_keys)
+            .await?
+            .into_iter()
+            .map(|(_, rec)| rec)
+            .collect(),
+    )
+}
+
+/// Reads and decrypts the requested storage record keys in batches of at most
+/// [`STORAGE_READ_MAX_ITEMS`], returning each record with its raw storage ID.
+pub async fn read_storage_records_with_keys(
+    transport: &SignalTransport,
+    auth_header: &str,
+    storage_key: &StorageKey,
+    record_ikm: Option<&[u8]>,
+    raw_keys: Vec<Vec<u8>>,
+) -> Result<Vec<(Vec<u8>, StorageRecord)>> {
     if raw_keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -223,24 +245,28 @@ pub async fn read_storage_records(
         HeaderValue::from_static("application/x-protobuf"),
     );
 
-    let op = ReadOperation { read_key: raw_keys };
-    let reply = transport
-        .https_request(
-            STORAGE_HTTP_HOST,
-            Method::PUT,
-            "/v1/storage/read",
-            headers,
-            Some(Bytes::from(op.encode_to_vec())),
-            Duration::from_secs(30),
-        )
-        .await?
-        .ensure_success("/v1/storage/read")?;
+    let mut out = Vec::with_capacity(raw_keys.len());
+    for chunk in raw_keys.chunks(STORAGE_READ_MAX_ITEMS) {
+        let op = ReadOperation {
+            read_key: chunk.to_vec(),
+        };
+        let reply = transport
+            .https_request(
+                STORAGE_HTTP_HOST,
+                Method::PUT,
+                "/v1/storage/read",
+                headers.clone(),
+                Some(Bytes::from(op.encode_to_vec())),
+                Duration::from_secs(30),
+            )
+            .await?
+            .ensure_success("/v1/storage/read")?;
 
-    let items = StorageItems::decode(reply.body)?;
-    let mut out = Vec::with_capacity(items.items.len());
-    for item in &items.items {
-        if let Ok(rec) = storage_key.decrypt_item(record_ikm, item) {
-            out.push(rec);
+        let items = StorageItems::decode(reply.body)?;
+        for item in items.items {
+            if let Ok(rec) = storage_key.decrypt_item(record_ikm, &item) {
+                out.push((item.key, rec));
+            }
         }
     }
     Ok(out)
@@ -431,8 +457,12 @@ pub struct DecryptedGroupMember {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GroupCredentialsResponse {
+    #[serde(default)]
     credentials: Vec<GroupCredentialEntry>,
+    #[serde(default)]
+    call_link_auth_credentials: Vec<GroupCredentialEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -440,6 +470,13 @@ struct GroupCredentialsResponse {
 struct GroupCredentialEntry {
     redemption_time: u64,
     credential: String,
+}
+
+/// Daily ZK auth credentials returned by `GET /v1/certificate/auth/group` (groups + call links).
+#[derive(Clone, Default)]
+pub struct DailyAuthCredentials {
+    pub group: HashMap<u64, AuthCredentialWithPniResponse>,
+    pub call_link: HashMap<u64, CallLinkAuthCredentialResponse>,
 }
 
 /// Builds the `GET /v1/certificate/auth/group` path for a 7-day redemption window starting at
@@ -451,11 +488,11 @@ pub fn group_auth_credentials_path(today_redemption_secs: u64) -> String {
     )
 }
 
-/// Fetches daily ZK group auth credentials (`GET /v1/certificate/auth/group`) keyed by `redemption_time`.
-pub async fn fetch_group_auth_credentials(
+/// Fetches daily ZK group + call-link auth credentials (`GET /v1/certificate/auth/group`) keyed by `redemption_time`.
+pub async fn fetch_daily_auth_credentials(
     auth_ws: &ChatConnection,
     today_redemption_secs: u64,
-) -> Result<HashMap<u64, AuthCredentialWithPniResponse>> {
+) -> Result<DailyAuthCredentials> {
     let path = group_auth_credentials_path(today_redemption_secs);
     let reply = SignalTransport::ws_request(
         auth_ws,
@@ -470,16 +507,98 @@ pub async fn fetch_group_auth_credentials(
 
     let parsed: GroupCredentialsResponse = serde_json::from_slice(&reply.body)
         .map_err(|e| SignalError::Transport(format!("parse group credentials: {e}")))?;
-    let mut out = HashMap::new();
-    for entry in parsed.credentials {
+    let mut group = HashMap::new();
+    let mut group_failures = 0usize;
+    for entry in &parsed.credentials {
         let bytes = BASE64
             .decode(&entry.credential)
             .map_err(|_| SignalError::Crypto("invalid group credential base64"))?;
-        if let Ok(cred) = AuthCredentialWithPniResponse::new(&bytes) {
-            out.insert(entry.redemption_time, cred);
+        match AuthCredentialWithPniResponse::new(&bytes) {
+            Ok(cred) => {
+                group.insert(entry.redemption_time, cred);
+            }
+            Err(_) => group_failures += 1,
         }
     }
-    Ok(out)
+    if group_failures > 0 {
+        log::warn!("Skipped {group_failures} invalid group auth credential(s)");
+        if group.is_empty() && !parsed.credentials.is_empty() {
+            return Err(SignalError::Crypto(
+                "all group auth credentials failed to decode",
+            ));
+        }
+    }
+    let mut call_link = HashMap::new();
+    let mut call_link_failures = 0usize;
+    for entry in &parsed.call_link_auth_credentials {
+        let bytes = BASE64
+            .decode(&entry.credential)
+            .map_err(|_| SignalError::Crypto("invalid call link credential base64"))?;
+        match zkgroup::deserialize::<CallLinkAuthCredentialResponse>(&bytes) {
+            Ok(cred) => {
+                call_link.insert(entry.redemption_time, cred);
+            }
+            Err(_) => call_link_failures += 1,
+        }
+    }
+    if call_link_failures > 0 {
+        log::warn!("Skipped {call_link_failures} invalid call link auth credential(s)");
+        if call_link.is_empty() && !parsed.call_link_auth_credentials.is_empty() {
+            return Err(SignalError::Crypto(
+                "all call link auth credentials failed to decode",
+            ));
+        }
+    }
+    Ok(DailyAuthCredentials { group, call_link })
+}
+
+/// Fetches daily ZK group auth credentials (`GET /v1/certificate/auth/group`) keyed by `redemption_time`.
+pub async fn fetch_group_auth_credentials(
+    auth_ws: &ChatConnection,
+    today_redemption_secs: u64,
+) -> Result<HashMap<u64, AuthCredentialWithPniResponse>> {
+    Ok(fetch_daily_auth_credentials(auth_ws, today_redemption_secs)
+        .await?
+        .group)
+}
+
+/// Fetches a Groups v2 external membership credential token (`GET /v2/groups/token`)
+/// used by RingRTC `GroupCall.setMembershipProof` and `CallManager.peekGroupCall`.
+pub async fn fetch_external_group_credential(
+    transport: &SignalTransport,
+    auth_header: &str,
+) -> Result<Vec<u8>> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        HeaderValue::from_str(auth_header).map_err(|_| SignalError::Config("invalid auth"))?,
+    );
+    let reply = transport
+        .https_request(
+            STORAGE_HTTP_HOST,
+            Method::GET,
+            "/v2/groups/token",
+            headers,
+            None,
+            Duration::from_secs(30),
+        )
+        .await?
+        .ensure_success("/v2/groups/token")?;
+
+    let cred = gp::ExternalGroupCredential::decode(reply.body)?;
+    if cred.token.is_empty() {
+        return Err(SignalError::InvalidEnvelope(
+            "empty external group credential token",
+        ));
+    }
+    Ok(cred.token.into_bytes())
+}
+
+/// Encrypts a member's `Aci` under the group's `GroupSecretParams` into a `UuidCiphertext`
+/// (passed to RingRTC `GroupCall.GroupMemberInfo`).
+pub fn encrypt_group_member_aci(group_master_key: [u8; 32], aci: Aci) -> Vec<u8> {
+    let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(group_master_key));
+    zkgroup::serialize(&params.encrypt_service_id(aci.into()))
 }
 
 /// Builds a `Basic` Authorization header for Signal's Groups v2 server using `zkgroup`.
@@ -1171,5 +1290,20 @@ mod tests {
         assert_eq!(parsed.credentials.len(), 1);
         assert_eq!(parsed.credentials[0].redemption_time, start);
         assert_eq!(parsed.credentials[0].credential, "AQID");
+        assert_eq!(parsed.call_link_auth_credentials.len(), 1);
+        assert_eq!(parsed.call_link_auth_credentials[0].redemption_time, start);
+        assert_eq!(parsed.call_link_auth_credentials[0].credential, "BAUG");
+    }
+
+    #[test]
+    fn group_member_aci_encryption_roundtrips_with_group_params() {
+        let mk = [0x42u8; 32];
+        let aci = Aci::from_uuid_bytes([0x13; 16]);
+        let ct = encrypt_group_member_aci(mk, aci);
+        let params = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(mk));
+        let dec = params
+            .decrypt_service_id(zkgroup::deserialize(&ct).unwrap())
+            .unwrap();
+        assert_eq!(dec, libsignal_core::ServiceId::Aci(aci));
     }
 }

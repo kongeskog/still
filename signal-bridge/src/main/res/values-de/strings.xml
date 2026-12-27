@@ -6,8 +6,10 @@
     <string name="channel_connection_description">Wird angezeigt, solange Still mit Signal verbunden ist</string>
     <string name="channel_messages">Nachrichten</string>
     <string name="incoming_call">Eingehender Anruf</string>
+    <string name="incoming_group_call">Eingehender Gruppenanruf</string>
     <string name="ongoing_call">Laufender Anruf</string>
     <string name="call_calling">Anrufen…</string>
     <string name="call_ringing">Klingelt…</string>
     <string name="call_connecting">Verbinde…</string>
+    <string name="call_waiting_approval">Warte auf Einlass…</string>
 </resources>

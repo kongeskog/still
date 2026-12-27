@@ -48,4 +48,19 @@
     <string name="app_only_main_device_can_link">Only the main device can link another device.</string>
     <string name="app_linking_failed">Linking failed.</string>
     <string name="app_linking_failed_reason">Linking failed (%1$s).</string>
+    <string name="app_waiting_approval">Waiting to be let in…</string>
+    <string name="app_pending_count">%1$d waiting</string>
+    <string name="app_incoming_group_call">Incoming group call…</string>
+    <string name="app_group_call_subtitle">Group voice call</string>
+    <string name="app_call_link_subtitle">Signal call link</string>
+    <string name="app_call_name">Call name</string>
+    <string name="app_downloading">Downloading…</string>
+    <string name="app_saving">Saving…</string>
+    <string name="app_photo_saved">Saved to Pictures/Still</string>
+    <string name="app_photos_saved">%1$d saved to Pictures/Still</string>
+    <string name="app_photo_save_failed">Could not save photo</string>
+    <string name="app_file_saved">Saved to Download/Still</string>
+    <string name="app_files_saved">%1$d saved to Download/Still</string>
+    <string name="app_file_save_failed">Could not save file</string>
+    <string name="app_voice_save_failed">Could not save voice note</string>
 </resources>
