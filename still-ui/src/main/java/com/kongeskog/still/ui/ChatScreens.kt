@@ -183,8 +183,8 @@ fun ConversationListScreen(
                         )
                     }
                     // Pinned conversations come first; a solid rule closes them off from the rest.
-                    if (thread.pinned && threads.getOrNull(i + 1)?.pinned != true) {
-                        HorizontalDividerMMD(Modifier.padding(horizontal = 16.dp), thickness = 3.dp)
+                    if (thread.pinned && threads.getOrNull(i + 1)?.pinned == false) {
+                        HorizontalDividerMMD(Modifier.padding(horizontal = 16.dp), thickness = 1.dp)
                     } else {
                         DottedDivider()
                     }
