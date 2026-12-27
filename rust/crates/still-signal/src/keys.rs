@@ -203,7 +203,7 @@ pub async fn fetch_prekey_bundles(
             .get_pre_keys(UserBasedAuthorization::AccessKey(key), target, spec)
             .await;
         match res {
-            Ok(pair) => return Ok(pair),
+            Ok(resp) => return Ok((resp.identity_key, resp.pre_key_bundles)),
             Err(
                 RequestError::Other(GetPreKeysFailure::Unauthorized)
                 | RequestError::Disconnected(_)

@@ -20,7 +20,9 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use libsignal_core::{Aci, DeviceId};
 use libsignal_net::auth::Auth as SvrAuth;
-use libsignal_net::certs::SIGNAL_ROOT_CERTIFICATES;
+use libsignal_net::certs::{
+    ExpireEd25519Root, ExpireRsaRoot, RootCertificates, SignalRootCertificates as _,
+};
 use libsignal_net::chat::server_requests::{ProvisioningEvent, ServerEvent};
 use libsignal_net::chat::{
     AuthenticatedChatHeaders, ChatConnection, ChatHeaders, ConnectError as ChatConnectError,
@@ -132,6 +134,8 @@ impl SignalTransport {
             inner: chat_connect.route_provider_with_options(
                 EnableDomainFronting::No,
                 EnforceMinimumTls::Yes,
+                ExpireEd25519Root::No,
+                ExpireRsaRoot::No,
                 OverrideNagleAlgorithm::OverrideToOff,
             ),
             mode: DirectOrProxyMode::DirectOnly,
@@ -275,6 +279,8 @@ impl SignalTransport {
             inner: chat_connect.route_provider_with_options(
                 EnableDomainFronting::No,
                 EnforceMinimumTls::Yes,
+                ExpireEd25519Root::No,
+                ExpireRsaRoot::No,
                 OverrideNagleAlgorithm::OverrideToOff,
             ),
             mode: DirectOrProxyMode::DirectOnly,
@@ -343,6 +349,8 @@ impl SignalTransport {
                 .enclave_websocket_provider_with_options(
                     EnableDomainFronting::No,
                     EnforceMinimumTls::Yes,
+                    ExpireEd25519Root::No,
+                    ExpireRsaRoot::No,
                     OverrideNagleAlgorithm::OverrideToOff,
                 )
                 .map_routes(move |mut route| {
@@ -521,7 +529,7 @@ fn build_pinned_ssl_connector(host: &str) -> Result<SslConnector> {
     builder
         .set_min_proto_version(Some(SslVersion::TLS1_3))
         .map_err(|e| SignalError::Transport(format!("set TLS 1.3: {e}")))?;
-    SIGNAL_ROOT_CERTIFICATES
+    RootCertificates::signal_root_certs(ExpireEd25519Root::No, ExpireRsaRoot::No)
         .apply_to_connector(&mut builder, Host::Domain(host))
         .map_err(|e| SignalError::Transport(format!("apply pinned certs: {e}")))?;
     Ok(builder.build())
