@@ -90,17 +90,20 @@ class FakeForumClient:
     def update_review(self, topic_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         self.calls.append(("update_review", (topic_id, payload)))
         old_ver = self.review["apk_version"]
+        old_sha = self.review["apk_checksum"]
         new_ver = payload["review"]["apk_version"]
+        new_sha = payload["review"]["apk_checksum"]
         self.review.update(payload["review"])
         if self.create_audit_on_update:
             next_id = self.posts[-1][0] + 1
             next_num = self.posts[-1][1] + 1
-            audit_prefix = (
-                f"{MOD.AUDIT_START}\n"
-                f"> **Review updated by @kongeskog**\n>\n"
-                f"> - **Version**: `{old_ver}` → `{new_ver}`\n"
-                f"{MOD.AUDIT_END}"
-            )
+            lines = [f"{MOD.AUDIT_START}", "> **Review updated by @kongeskog**", ">"]
+            if old_ver != new_ver:
+                lines.append(f"> - **Version**: `{old_ver}` → `{new_ver}`")
+            if old_sha != new_sha:
+                lines.append(f"> - **Checksum**: `{old_sha}` → `{new_sha}`")
+            lines.append(MOD.AUDIT_END)
+            audit_prefix = "\n".join(lines)
             # Matches real Mudita Forum behavior: editable raw starts empty, prefix lives in /raw.
             self.posts.append((next_id, next_num, "kongeskog", audit_prefix, ""))
         return {"review": dict(self.review)}
@@ -233,6 +236,25 @@ class UpdateForumReleaseTest(unittest.TestCase):
         self.assertTrue(res["dry_run"])
         self.assertFalse(res["review_updated"])
         self.assertEqual([name for name, _ in client.calls], ["get_review"])
+
+    def test_checksum_only_refresh_does_not_duplicate_release_notes(self) -> None:
+        client = FakeForumClient(sample_review())
+        url = "https://github.com/kongeskog/still/releases/download/v0.2.8/still-0.2.8.apk"
+        notes = "## What's New\n- Fixed stuck call state"
+        MOD.update_forum_release(
+            client, topic_id=16492, version="0.2.8", apk_url=url, checksum=SHA_NEW, notes=notes,
+            poll_attempts=1, poll_delay_secs=0,
+        )
+        client.calls.clear()
+        sha_ci = "d" * 64
+        res2 = MOD.update_forum_release(
+            client, topic_id=16492, version="0.2.8", apk_url=url, checksum=sha_ci, notes=notes,
+            poll_attempts=1, poll_delay_secs=0,
+        )
+        self.assertTrue(res2["review_updated"])
+        self.assertFalse(res2["comment_updated"])
+        self.assertEqual(res2["comment_post_id"], 101)
+        self.assertFalse(any(name == "create_post" for name, _ in client.calls))
 
     def test_cookie_formatter_accepts_raw_token_or_header(self) -> None:
         self.assertEqual(MOD.format_cookie_header("abc123"), "_t=abc123")

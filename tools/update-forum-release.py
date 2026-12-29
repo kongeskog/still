@@ -161,6 +161,7 @@ def is_matching_audit_post(
     raw: str,
     *,
     version: str,
+    checksum: str = "",
     expected_username: str | None = None,
     post_username: str | None = None,
 ) -> bool:
@@ -168,7 +169,9 @@ def is_matching_audit_post(
         return False
     if AUDIT_START not in raw or AUDIT_END not in raw:
         return False
-    return f"`{version.strip()}`" in raw or version.strip() in raw
+    v = version.strip()
+    c = checksum.strip().lower()
+    return (bool(v) and (f"`{v}`" in raw or v in raw)) or (bool(c) and c in raw.lower())
 
 
 class ForumClient:
@@ -509,13 +512,14 @@ def find_audit_post(
     *,
     topic_id: int,
     version: str,
+    checksum: str = "",
     expected_username: str | None,
     min_post_id: int = 0,
     attempts: int = 5,
     delay_secs: float = 1.5,
 ) -> tuple[int, str, str] | None:
     """
-    Locates the newest audit comment matching `version` (and optionally `id > min_post_id`).
+    Locates the newest audit comment matching `version` or `checksum` (and optionally `id > min_post_id`).
     Returns `(post_id, full_raw_with_prefix, editable_raw)`.
     """
     for attempt in range(attempts):
@@ -536,6 +540,7 @@ def find_audit_post(
                 if is_matching_audit_post(
                     full_raw,
                     version=version,
+                    checksum=checksum,
                     expected_username=expected_username,
                     post_username=uname,
                 ):
@@ -628,11 +633,40 @@ def update_forum_release(
         result["review_updated"] = True
 
     clean_notes = notes.strip()
+    version_changed = (current.get("apk_version") or "").strip() != version.strip()
     if clean_notes:
+        # On a checksum-only refresh of an already-published version, skip re-posting duplicate
+        # release notes if an earlier audit comment for this version already carries notes.
+        if not version_changed and not force_notes:
+            stream_now = client.get_topic_stream(topic_id)
+            earlier = [pid for pid in stream_now[-10:] if not prev_last_post_id or pid <= prev_last_post_id]
+            for post in reversed(client.get_posts(topic_id, earlier)):
+                pid = int(post["id"])
+                pnum = post.get("post_number")
+                uname = post.get("username")
+                if author_username and uname and uname.lower() != author_username.lower():
+                    continue
+                full_raw = (
+                    client.get_raw_with_prefix(topic_id, int(pnum))
+                    if pnum is not None
+                    else client.get_post_raw(pid)
+                )
+                if is_matching_audit_post(
+                    full_raw,
+                    version=version,
+                    checksum="",
+                    expected_username=author_username,
+                    post_username=uname,
+                ):
+                    if client.get_post_raw(pid).strip():
+                        result["comment_post_id"] = pid
+                        return result
+
         audit = find_audit_post(
             client,
             topic_id=topic_id,
             version=version,
+            checksum=payload["review"]["apk_checksum"],
             expected_username=author_username,
             min_post_id=prev_last_post_id if result["review_updated"] else 0,
             attempts=poll_attempts,
