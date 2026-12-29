@@ -140,6 +140,25 @@ private const val ID_EARPIECE_FALLBACK = -1
 private const val ID_SPEAKER_FALLBACK = -2
 private const val GROUP_RING_MAX_MEMBERS = 16
 private const val SFU_CALL_TIMEOUT_SECS = 25L
+internal const val INCOMING_SETUP_GRACE_MS = 30_000L
+
+/**
+ * Returns true when internal call handles are left populated while the UI phase is [CallPhase.Idle].
+ * Multi-party handles are never valid while idle; a 1:1 [peer] is only valid during the brief
+ * incoming-call setup window between `onStartCall` and `LOCAL_RINGING`.
+ */
+internal fun isStaleIdleCallState(
+    phase: CallPhase,
+    hasPeer: Boolean,
+    hasMultiParty: Boolean,
+    idlePeerAgeMs: Long?,
+    incomingSetupGraceMs: Long = INCOMING_SETUP_GRACE_MS,
+): Boolean {
+    if (phase != CallPhase.Idle) return false
+    if (hasMultiParty) return true
+    if (!hasPeer) return false
+    return idlePeerAgeMs == null || idlePeerAgeMs >= incomingSetupGraceMs
+}
 
 /**
  * Audio-only 1:1, Group, and Call Link voice calls on Signal's calling engine, RingRTC.
@@ -239,6 +258,7 @@ internal class Calls(
     }
     private val egl: EglBase? by lazy { try { EglBase.create() } catch (_: Throwable) { null } }
     private var peer: Peer? = null
+    private var idlePeerSetAt: Long = 0L
     private var activeGroupCall: GroupCall? = null
     private var activeGroupThreadId: Long = 0L
     private var activeGroupIdBytes: ByteArray? = null
@@ -261,8 +281,27 @@ internal class Calls(
 
     private fun isBusy(): Boolean = peer != null || isMultiPartyBusy() || state.phase != CallPhase.Idle
 
+    private fun busySummary(): String =
+        "phase=${state.phase} peer=${peer != null} group=${activeGroupCall != null} ring=${pendingGroupRing != null} link=${activeCallLinkRoomId != null} groupTid=${activeGroupThreadId != 0L}"
+
+    /** Recovers from any leaked internal call handle left behind while the call phase is Idle. */
+    private fun reapStaleIdleState(reason: String) {
+        val ageMs = if (peer != null && idlePeerSetAt > 0L) {
+            (SystemClock.elapsedRealtime() - idlePeerSetAt).coerceAtLeast(0L)
+        } else {
+            null
+        }
+        if (!isStaleIdleCallState(state.phase, peer != null, isMultiPartyBusy(), ageMs)) return
+        Log.w(TAG, "Recovering stale idle call state before $reason (${busySummary()} ageMs=$ageMs)")
+        peer?.let { stale -> runCatching { manager?.drop(stale.callId) } }
+        ended()
+    }
+
     private fun update(change: (CallState) -> CallState) {
         state = change(state)
+        if (state.phase != CallPhase.Idle) {
+            idlePeerSetAt = 0L
+        }
         updateProximityWakeLock(state.phase, state.audioRoute)
         onState(state)
     }
@@ -304,6 +343,7 @@ internal class Calls(
 
     /** Signalling decoded by Rust `still-core` from an incoming Signal `CallMessage`. */
     fun received(call: FfiIncomingCall) = run("Call signalling") { engine ->
+        reapStaleIdleState("received")
         val aci = call.senderAci
         val senderDevice = call.senderDeviceId
         val peerMatch = peer?.aci == aci
@@ -342,8 +382,9 @@ internal class Calls(
                 return@let
             }
             val type = if (offer.video) CallManager.CallMediaType.VIDEO_CALL else CallManager.CallMediaType.AUDIO_CALL
-            val wasIdle = !isBusy()
-            if (wasIdle) peer = remote
+            // Do not set `peer` here: if RingRTC drops an expired/glare/duplicate offer without
+            // emitting `onStartCall`/`onCallEnded`, setting `peer` early would wedge `isBusy()`
+            // while `state.phase` stays `Idle`. `onStartCall` sets `peer` once RingRTC accepts it.
             try {
                 engine.receivedOffer(
                     remote.callId, remote, senderDevice, offer.opaque, call.ageSeconds, type,
@@ -351,7 +392,6 @@ internal class Calls(
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "Receiving call offer failed: ${t.javaClass.simpleName}")
-                if (wasIdle && peer === remote) peer = null
                 return@let
             }
         }
@@ -395,12 +435,31 @@ internal class Calls(
 
     /** Starts a 1:1 voice call to the person a conversation is with. */
     fun start(threadId: Long) = executor.execute {
-        val engine = manager ?: return@execute
-        if (isBusy()) return@execute
-        val info = try { core.callPeerForThread(threadId) } catch (_: Throwable) { null } ?: return@execute
-        if (info.aci == selfAci || info.blocked) return@execute
+        val engine = manager ?: run {
+            Log.w(TAG, "startCall ignored: engine unavailable")
+            return@execute
+        }
+        reapStaleIdleState("startCall")
+        if (isBusy()) {
+            Log.w(TAG, "startCall ignored: busy (${busySummary()})")
+            return@execute
+        }
+        val info = try {
+            core.callPeerForThread(threadId)
+        } catch (t: Throwable) {
+            Log.w(TAG, "startCall failed: peer lookup error (${t.javaClass.simpleName})")
+            null
+        } ?: run {
+            Log.w(TAG, "startCall ignored: peer lookup returned null")
+            return@execute
+        }
+        if (info.aci == selfAci || info.blocked) {
+            Log.w(TAG, "startCall ignored: self=${info.aci == selfAci} blocked=${info.blocked}")
+            return@execute
+        }
         val remote = Peer(info.aci, threadId, info.name, CallId(SecureRandom().nextLong()))
         peer = remote
+        idlePeerSetAt = 0L
         startAudioMonitoring()
         val routes = queryAudioRoutes()
         val initialRoute = preferredRoute(routes)
@@ -431,14 +490,32 @@ internal class Calls(
      * members via `GroupCall.ringAll()` as soon as joined; otherwise joins silently.
      */
     fun startGroupCall(threadId: Long, ringIfEmpty: Boolean = true) = executor.execute {
-        if (isBusy()) return@execute
+        reapStaleIdleState("startGroupCall")
+        if (isBusy()) {
+            Log.w(TAG, "startGroupCall ignored: busy (${busySummary()})")
+            return@execute
+        }
         startGroupCallOnExecutor(threadId, ringIfEmpty)
     }
 
     private fun startGroupCallOnExecutor(threadId: Long, ringIfEmpty: Boolean) {
-        val engine = manager ?: return
-        val info = try { core.groupCallPeerForThread(threadId) } catch (_: Throwable) { null } ?: return
-        if (info.blocked) return
+        val engine = manager ?: run {
+            Log.w(TAG, "startGroupCall ignored: engine unavailable")
+            return
+        }
+        val info = try {
+            core.groupCallPeerForThread(threadId)
+        } catch (t: Throwable) {
+            Log.w(TAG, "startGroupCall failed: group lookup error (${t.javaClass.simpleName})")
+            null
+        } ?: run {
+            Log.w(TAG, "startGroupCall ignored: group lookup returned null")
+            return
+        }
+        if (info.blocked) {
+            Log.w(TAG, "startGroupCall ignored: blocked")
+            return
+        }
 
         val alreadyActive = (groupPeekCache[threadId]?.activeCount ?: 0) > 0
         val willRing = ringIfEmpty && !alreadyActive && info.memberCount in 1..GROUP_RING_MAX_MEMBERS
@@ -554,8 +631,21 @@ internal class Calls(
     /** Joins an audio-only Signal Call Link voice call. */
     fun joinCallLink(rootKeyBytes: ByteArray, adminPasskey: ByteArray?, displayName: String) {
         executor.execute {
-            if (isBusy()) return@execute
-            val parsedKey = try { CallLinkRootKey(rootKeyBytes) } catch (_: Throwable) { return@execute }
+            if (manager == null) {
+                Log.w(TAG, "joinCallLink ignored: engine unavailable")
+                return@execute
+            }
+            reapStaleIdleState("joinCallLink")
+            if (isBusy()) {
+                Log.w(TAG, "joinCallLink ignored: busy (${busySummary()})")
+                return@execute
+            }
+            val parsedKey = try {
+                CallLinkRootKey(rootKeyBytes)
+            } catch (t: Throwable) {
+                Log.w(TAG, "joinCallLink ignored: invalid root key (${t.javaClass.simpleName})")
+                return@execute
+            }
             val roomId = CallLinks.roomIdString(parsedKey)
             val isHost = adminPasskey != null && adminPasskey.isNotEmpty()
             val title = displayName.ifBlank { "Signal call" }
@@ -605,8 +695,13 @@ internal class Calls(
                 }
                 val sfu = core.sfuUrl()
                 executor.execute {
+                    if (activeCallLinkRoomId != roomId || state.phase == CallPhase.Idle) {
+                        return@execute
+                    }
                     val engine = manager
-                    if (engine == null || activeCallLinkRoomId != roomId || state.phase == CallPhase.Idle) {
+                    if (engine == null) {
+                        Log.w(TAG, "joinCallLink aborted: engine unavailable")
+                        ended()
                         return@execute
                     }
                     val gc = try {
@@ -1491,6 +1586,9 @@ internal class Calls(
             }
             current.callId = callId
             peer = current
+            if (state.phase == CallPhase.Idle) {
+                idlePeerSetAt = SystemClock.elapsedRealtime()
+            }
             callWakeLock.acquire(2 * 3600_000L)
             ioExecutor.execute {
                 val servers = try {
@@ -1593,6 +1691,7 @@ internal class Calls(
         runCatching { audio.abandonAudioFocusRequest(audioFocusRequest) }
         if (callWakeLock.isHeld) callWakeLock.release()
         peer = null
+        idlePeerSetAt = 0L
         activeGroupThreadId = 0L
         activeGroupIdBytes = null
         shouldRingGroup = false
@@ -1606,7 +1705,14 @@ internal class Calls(
         update { CallState() }
     }
 
-    override fun onCallConcluded(remote: Remote?) = Unit
+    override fun onCallConcluded(remote: Remote?) {
+        Log.i(TAG, "Call concluded")
+        executor.execute {
+            if (isMultiPartyBusy() || peer == null) return@execute
+            if (remote is Peer && remote !== peer && remote.callId != peer?.callId) return@execute
+            ended()
+        }
+    }
     override fun onNetworkRouteChanged(remote: Remote?, route: NetworkRoute?) = Unit
     override fun onAudioLevels(remote: Remote?, captured: Int, received: Int) = Unit
     override fun onLowBandwidthForVideo(remote: Remote?, recovered: Boolean) = Unit
@@ -1743,6 +1849,7 @@ internal class Calls(
                 CallManager.RingUpdate.REQUESTED -> {
                     val info = try { core.groupCallPeerForGroupId(gidCopy) } catch (_: Throwable) { null }
                     if (info == null || info.blocked) return@execute
+                    reapStaleIdleState("groupRing")
                     if (isBusy()) {
                         if (pendingGroupRing?.ringId != ringId) {
                             try {
