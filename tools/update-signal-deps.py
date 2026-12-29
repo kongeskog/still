@@ -4,8 +4,7 @@
 Tracks:
   1. signalapp/libsignal (rust/Cargo.toml) + its matching signalapp/boring tag
   2. org.signal:ringrtc-android on Maven Central (signal-bridge/build.gradle.kts)
-  3. signalapp/Signal-Android latest stable release for USER_AGENT (rust/crates/still-signal/src/env.rs)
-  4. LIBRARIES_UPDATED date stamp (rust/crates/still-signal/src/env.rs)
+  3. LIBRARIES_UPDATED date stamp (rust/crates/still-signal/src/env.rs)
 
 Usage:
   python3 tools/update-signal-deps.py [--check]
@@ -166,31 +165,22 @@ def main() -> int:
         r'org\.signal:ringrtc-android:([0-9]+\.[0-9]+\.[0-9]+)',
         gradle_text,
     )
-    cur_android_m = re.search(
-        r'Signal-Android/([0-9]+\.[0-9]+\.[0-9]+)',
-        env_text,
-    )
 
-    if not (cur_libsignal_m and cur_boring_m and cur_ringrtc_m and cur_android_m):
+    if not (cur_libsignal_m and cur_boring_m and cur_ringrtc_m):
         raise RuntimeError("Failed to locate one or more current Signal version pins in repo files")
 
     cur_libsignal = cur_libsignal_m.group(1)
     cur_boring = cur_boring_m.group(1)
     cur_ringrtc = cur_ringrtc_m.group(1)
-    cur_android = cur_android_m.group(1)
 
     new_libsignal = latest_github_semver_tag("signalapp/libsignal")
     new_ringrtc = latest_ringrtc_maven_version()
-    new_android_tag = latest_github_semver_tag("signalapp/Signal-Android")
-    new_android = new_android_tag.lstrip("v")
 
     # Only move forward (never downgrade if a prerelease/newer local pin exists).
     if parse_semver(new_libsignal) <= parse_semver(cur_libsignal):
         new_libsignal = cur_libsignal
     if parse_semver(new_ringrtc) <= parse_semver(cur_ringrtc):
         new_ringrtc = cur_ringrtc
-    if parse_semver(new_android) <= parse_semver(cur_android):
-        new_android = cur_android
 
     new_boring = cur_boring
     if new_libsignal != cur_libsignal:
@@ -205,8 +195,6 @@ def main() -> int:
         changes.append(f"- `signalapp/boring`: `{cur_boring}` -> `{new_boring}`")
     if new_ringrtc != cur_ringrtc:
         changes.append(f"- `org.signal:ringrtc-android`: `{cur_ringrtc}` -> `{new_ringrtc}`")
-    if new_android != cur_android:
-        changes.append(f"- `Signal-Android` user-agent version: `{cur_android}` -> `{new_android}`")
 
     changed = bool(changes)
     today = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
@@ -237,9 +225,6 @@ def main() -> int:
             )
             BRIDGE_GRADLE.write_text(gradle_text, encoding="utf-8")
 
-        if new_android != cur_android:
-            env_text = env_text.replace(f"Signal-Android/{cur_android}", f"Signal-Android/{new_android}")
-            env_text = env_text.replace(f"Signal-Android `v{cur_android}`", f"Signal-Android `v{new_android}`")
         if new_libsignal != cur_libsignal:
             env_text = env_text.replace(f"libsignal {cur_libsignal}", f"libsignal {new_libsignal}")
         env_text = re.sub(
@@ -254,8 +239,7 @@ def main() -> int:
     print(
         f"Current/Target: libsignal={cur_libsignal}->{new_libsignal}, "
         f"boring={cur_boring}->{new_boring}, "
-        f"ringrtc={cur_ringrtc}->{new_ringrtc}, "
-        f"signal-android={cur_android}->{new_android}"
+        f"ringrtc={cur_ringrtc}->{new_ringrtc}"
     )
 
     gh_output = os.environ.get("GITHUB_OUTPUT")
@@ -264,7 +248,6 @@ def main() -> int:
             fh.write(f"changed={'true' if changed else 'false'}\n")
             fh.write(f"libsignal={new_libsignal}\n")
             fh.write(f"ringrtc={new_ringrtc}\n")
-            fh.write(f"signal_android={new_android}\n")
             fh.write("summary<<EOF\n")
             fh.write(summary + "\n")
             fh.write("EOF\n")
