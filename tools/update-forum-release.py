@@ -30,12 +30,15 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -49,6 +52,7 @@ HTTP_TIMEOUT = 30
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 AUDIT_START = "<!-- apk-audit-start -->"
 AUDIT_END = "<!-- apk-audit-end -->"
+DEFAULT_CONFIG_DIR = Path.home() / ".config" / "mudita-forum"
 
 
 class ForumError(RuntimeError):
@@ -277,7 +281,8 @@ class ForumClient:
         return review
 
     def get_topic_stream(self, topic_id: int) -> list[int]:
-        data = self.request_json("GET", f"/t/{topic_id}.json")
+        bust = int(time.time() * 1000)
+        data = self.request_json("GET", f"/t/{topic_id}.json?_={bust}")
         stream = data.get("post_stream", {}).get("stream", [])
         return [int(pid) for pid in stream]
 
@@ -289,11 +294,21 @@ class ForumClient:
         return list(data.get("post_stream", {}).get("posts", []))
 
     def get_post_raw(self, post_id: int) -> str:
+        """Returns the editable `raw` markdown from `/posts/<id>.json` (excludes plugin audit prefix)."""
         data = self.request_json("GET", f"/posts/{post_id}.json")
         raw = data.get("raw")
         if isinstance(raw, str):
             return raw
         raise ForumError(f"Post {post_id} JSON did not include raw markdown")
+
+    def get_raw_with_prefix(self, topic_id: int, post_number: int) -> str:
+        """Returns the full raw markdown from `/raw/<topic_id>/<post_number>` (includes `<!-- apk-audit-start -->`)."""
+        raw = self.request_raw(
+            "GET",
+            f"/raw/{topic_id}/{post_number}",
+            accept="text/plain, */*",
+        )
+        return raw.decode("utf-8", errors="replace")
 
     def validate_link(self, url: str) -> dict[str, Any]:
         return self.request_json(
@@ -335,6 +350,159 @@ class ForumClient:
             write=True,
         )
 
+    def get_current_session(self) -> dict[str, Any]:
+        return self.request_json("GET", "/session/current.json", write=False)
+
+
+def read_secret_file(path: Path) -> str:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def write_secret_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    path.write_text(content.strip() + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def start_user_api_key_flow(
+    forum_base: str,
+    config_dir: Path,
+    *,
+    app_name: str = "Mudita Forum Release Updater",
+    scopes: str = "read,write",
+) -> str:
+    """Generates a temporary RSA-2048 keypair, saves it to `pending-key.json`, and returns the auth URL."""
+    with tempfile.TemporaryDirectory() as td:
+        priv_path = Path(td) / "priv.pem"
+        pub_path = Path(td) / "pub.pem"
+        subprocess.run(
+            ["openssl", "genrsa", "-out", str(priv_path), "2048"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["openssl", "rsa", "-in", str(priv_path), "-pubout", "-out", str(pub_path)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        priv_pem = priv_path.read_text(encoding="utf-8")
+        pub_pem = pub_path.read_text(encoding="utf-8")
+
+    nonce = secrets.token_hex(16)
+    client_id = secrets.token_hex(16)
+    pending_path = config_dir / "pending-key.json"
+    write_secret_file(
+        pending_path,
+        json.dumps({"private_key_pem": priv_pem, "nonce": nonce, "client_id": client_id}),
+    )
+
+    params = urllib.parse.urlencode(
+        {
+            "application_name": app_name,
+            "client_id": client_id,
+            "scopes": scopes,
+            "nonce": nonce,
+            "public_key": pub_pem,
+        }
+    )
+    return f"{forum_base.rstrip('/')}/user-api-key/new?{params}"
+
+
+def decrypt_user_api_key_payload(private_key_pem: str, payload_b64: str, expected_nonce: str) -> str:
+    """Decrypts Discourse's RSA-PKCS1-encrypted base64 User API Key payload and validates the nonce."""
+    cleaned = "".join(payload_b64.split())
+    try:
+        ciphertext = base64.b64decode(cleaned, validate=True)
+    except Exception as e:
+        raise ForumError(f"Invalid base64 payload: {e}") from e
+
+    with tempfile.TemporaryDirectory() as td:
+        priv_path = Path(td) / "priv.pem"
+        ct_path = Path(td) / "payload.bin"
+        priv_path.write_text(private_key_pem, encoding="utf-8")
+        os.chmod(priv_path, 0o600)
+        ct_path.write_bytes(ciphertext)
+        proc = subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-decrypt",
+                "-inkey",
+                str(priv_path),
+                "-pkeyopt",
+                "rsa_padding_mode:pkcs1",
+                "-in",
+                str(ct_path),
+            ],
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise ForumError(f"Could not decrypt Discourse payload: {err}")
+        plaintext = proc.stdout.decode("utf-8")
+
+    try:
+        data = json.loads(plaintext)
+    except json.JSONDecodeError as e:
+        raise ForumError(f"Decrypted payload is not valid JSON: {e}") from e
+
+    if data.get("nonce") != expected_nonce:
+        raise ForumError("Nonce mismatch in decrypted Discourse payload")
+    key = data.get("key")
+    if not isinstance(key, str) or not key.strip():
+        raise ForumError("Decrypted Discourse payload missing `key`")
+    return key.strip()
+
+
+def finish_user_api_key_flow(config_dir: Path, payload_b64: str) -> Path:
+    pending_path = config_dir / "pending-key.json"
+    if not pending_path.is_file():
+        raise ForumError(f"No pending keypair found at {pending_path}; run --mint-user-api-key first.")
+    pending = json.loads(pending_path.read_text(encoding="utf-8"))
+    key = decrypt_user_api_key_payload(
+        pending["private_key_pem"],
+        payload_b64,
+        pending["nonce"],
+    )
+    key_path = config_dir / "user-api-key"
+    write_secret_file(key_path, key)
+    pending_path.unlink(missing_ok=True)
+    return key_path
+
+
+def check_auth(client: ForumClient, *, test_apk_url: str) -> dict[str, Any]:
+    """Verifies Discourse identity and tests whether mudita's sideloaded-apps plugin accepts this auth."""
+    if not client.is_authenticated:
+        raise ForumError("No credentials configured (env var, CLI flag, or ~/.config/mudita-forum/).")
+    auth_kind = "cookie" if client.cookie else "user-api-key"
+    session = client.get_current_session()
+    user = (session.get("current_user") or {}).get("username")
+    out: dict[str, Any] = {
+        "auth_kind": auth_kind,
+        "username": user,
+        "session_ok": bool(user),
+        "plugin_validate_link_ok": False,
+        "plugin_status": None,
+        "plugin_detail": None,
+    }
+    try:
+        resp = client.validate_link(test_apk_url)
+        out["plugin_validate_link_ok"] = bool(resp.get("valid", False))
+        out["plugin_status"] = 200
+        out["plugin_detail"] = resp
+    except ForumError as e:
+        out["plugin_status"] = e.status
+        out["plugin_detail"] = str(e)
+    return out
+
 
 def find_audit_post(
     client: ForumClient,
@@ -345,8 +513,11 @@ def find_audit_post(
     min_post_id: int = 0,
     attempts: int = 5,
     delay_secs: float = 1.5,
-) -> tuple[int, str] | None:
-    """Locates the newest audit comment matching `version` (and optionally `id > min_post_id`)."""
+) -> tuple[int, str, str] | None:
+    """
+    Locates the newest audit comment matching `version` (and optionally `id > min_post_id`).
+    Returns `(post_id, full_raw_with_prefix, editable_raw)`.
+    """
     for attempt in range(attempts):
         stream = client.get_topic_stream(topic_id)
         candidates = [pid for pid in stream[-10:] if pid > min_post_id] if min_post_id > 0 else stream[-10:]
@@ -354,17 +525,22 @@ def find_audit_post(
             posts = client.get_posts(topic_id, candidates)
             for post in reversed(posts):
                 pid = int(post["id"])
+                pnum = post.get("post_number")
                 uname = post.get("username")
                 if expected_username and uname and uname.lower() != expected_username.lower():
                     continue
-                raw = client.get_post_raw(pid)
+                if pnum is not None:
+                    full_raw = client.get_raw_with_prefix(topic_id, int(pnum))
+                else:
+                    full_raw = client.get_post_raw(pid)
                 if is_matching_audit_post(
-                    raw,
+                    full_raw,
                     version=version,
                     expected_username=expected_username,
                     post_username=uname,
                 ):
-                    return pid, raw
+                    editable_raw = client.get_post_raw(pid)
+                    return pid, full_raw, editable_raw
         if attempt + 1 < attempts and delay_secs > 0:
             time.sleep(delay_secs)
     return None
@@ -463,8 +639,18 @@ def update_forum_release(
             delay_secs=poll_delay_secs,
         )
         if audit is not None:
-            post_id, raw_audit = audit
-            merged = merge_audit_post_with_notes(raw_audit, clean_notes, force=force_notes)
+            post_id, full_raw, editable_raw = audit
+            # Mudita's discourse-apk-ranking plugin strips `<!-- apk-audit-start -->...<!-- apk-audit-end -->`
+            # from `/posts/<id>.json`'s editable `raw` and automatically preserves it on PUT.
+            # When editable_raw does not contain the audit markers, send just the release notes;
+            # otherwise preserve the prefix explicitly.
+            if AUDIT_END not in editable_raw:
+                if not editable_raw.strip() or force_notes:
+                    merged: str | None = clean_notes
+                else:
+                    merged = None
+            else:
+                merged = merge_audit_post_with_notes(full_raw, clean_notes, force=force_notes)
             if merged is not None:
                 client.update_post(post_id, merged, edit_reason=f"Add release notes for v{version}")
                 result["comment_updated"] = True
@@ -527,14 +713,35 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--notes", help="Markdown release notes to append to the update comment")
     p.add_argument("--notes-file", type=Path, help="File containing markdown release notes")
     p.add_argument(
+        "--config-dir",
+        type=Path,
+        default=Path(os.environ.get("MUDITA_FORUM_CONFIG_DIR", str(DEFAULT_CONFIG_DIR))),
+        help=f"Directory for local auth files (default: {DEFAULT_CONFIG_DIR})",
+    )
+    p.add_argument(
         "--cookie",
         default=os.environ.get("MUDITA_FORUM_COOKIE", ""),
-        help="Discourse `_t` session cookie (or set MUDITA_FORUM_COOKIE)",
+        help="Discourse `_t` session cookie (or MUDITA_FORUM_COOKIE / <config-dir>/cookie)",
     )
     p.add_argument(
         "--user-api-key",
         default=os.environ.get("MUDITA_FORUM_USER_API_KEY", ""),
-        help="Discourse User API Key (or set MUDITA_FORUM_USER_API_KEY)",
+        help="Discourse User API Key (or MUDITA_FORUM_USER_API_KEY / <config-dir>/user-api-key)",
+    )
+    p.add_argument(
+        "--mint-user-api-key",
+        action="store_true",
+        help="Generate a temporary RSA keypair and print a Discourse /user-api-key/new authorization URL",
+    )
+    p.add_argument(
+        "--finish-user-api-key",
+        metavar="BASE64_PAYLOAD",
+        help="Decrypt the base64 payload copied from Discourse, save the key, and test plugin support",
+    )
+    p.add_argument(
+        "--check-auth",
+        action="store_true",
+        help="Verify configured credentials against /session/current.json and /sideloaded-apps/validate-link",
     )
     p.add_argument("--dry-run", action="store_true", help="Inspect live review and print payload without writing")
     p.add_argument("--skip-validation", action="store_true", help="Skip /validate-link and /compute-checksum calls")
@@ -543,8 +750,43 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def resolve_credentials(args: argparse.Namespace) -> tuple[str, str]:
+    cookie = args.cookie or read_secret_file(args.config_dir / "cookie")
+    user_api_key = args.user_api_key or read_secret_file(args.config_dir / "user-api-key")
+    return cookie, user_api_key
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    if args.mint_user_api_key:
+        url = start_user_api_key_flow(args.forum_base, args.config_dir)
+        print("Open this URL while logged into forum.mudita.com, click Authorize, and copy the payload:\n")
+        print(url)
+        print("\nThen finish with:")
+        print("  python3 tools/update-forum-release.py --finish-user-api-key '<copied-base64-payload>'")
+        return 0
+
+    if args.finish_user_api_key:
+        key_path = finish_user_api_key_flow(args.config_dir, args.finish_user_api_key)
+        print(f"Saved User API Key to {key_path}")
+        client = ForumClient(args.forum_base, user_api_key=read_secret_file(key_path))
+        test_url = args.apk_url or "https://github.com/kongeskog/still/releases/download/v0.2.8/still-0.2.8.apk"
+        print(json.dumps(check_auth(client, test_apk_url=test_url), indent=2))
+        return 0
+
+    cookie, user_api_key = resolve_credentials(args)
+    client = ForumClient(
+        args.forum_base,
+        cookie=cookie,
+        user_api_key=user_api_key,
+    )
+
+    if args.check_auth:
+        test_url = args.apk_url or "https://github.com/kongeskog/still/releases/download/v0.2.8/still-0.2.8.apk"
+        print(json.dumps(check_auth(client, test_apk_url=test_url), indent=2))
+        return 0
+
     if not args.topic_id:
         print("Error: --topic-id (or MUDITA_FORUM_TOPIC_ID) is required.", file=sys.stderr)
         return 2
@@ -576,11 +818,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    client = ForumClient(
-        args.forum_base,
-        cookie=args.cookie,
-        user_api_key=args.user_api_key,
-    )
     res = update_forum_release(
         client,
         topic_id=args.topic_id,

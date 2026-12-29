@@ -22,7 +22,9 @@ scan its own screen.
   Community App listing (`topic_id = 16492` on `forum.mudita.com`, powered by
   `discourse-apk-ranking`) with a new `apk_version`, `apk_link`, and SHA-256 `apk_checksum`,
   preserving all other fields, then appends the release notes to the auto-generated
-  `<!-- apk-audit-start -->` comment. Runs automatically in `.github/workflows/release.yml`
-  and `.github/workflows/sync-forum.yml` once `MUDITA_FORUM_COOKIE` (the Discourse `_t`
-  session cookie for `@kongeskog`) is added as a GitHub Actions repository secret.
+  `<!-- apk-audit-start -->` comment. Supports non-expiring Discourse User API Keys
+  (`--mint-user-api-key` / `--finish-user-api-key`, saved to `~/.config/mudita-forum/user-api-key`
+  or passed via `MUDITA_FORUM_USER_API_KEY`) as well as `_t` session cookies. Runs automatically
+  in `.github/workflows/release.yml` and `.github/workflows/sync-forum.yml` once
+  `MUDITA_FORUM_USER_API_KEY` is added as a GitHub Actions repository secret.
   Unit tests: `python3 -m unittest tools/test_update_forum_release.py`.

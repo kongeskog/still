@@ -26,14 +26,17 @@ class FakeForumClient:
         review: dict[str, Any],
         *,
         authenticated: bool = True,
-        existing_posts: list[tuple[int, str, str]] | None = None,
+        existing_posts: list[tuple[int, int, str, str, str]] | None = None,
         create_audit_on_update: bool = True,
         checksum_match: bool = True,
         link_valid: bool = True,
     ) -> None:
         self.review = dict(review)
         self.is_authenticated = authenticated
-        self.posts: list[tuple[int, str, str]] = list(existing_posts or [(100, "kongeskog", "initial")])
+        # (post_id, post_number, username, prefix_block, editable_raw)
+        self.posts: list[tuple[int, int, str, str, str]] = list(
+            existing_posts or [(100, 1, "kongeskog", "", "initial")]
+        )
         self.create_audit_on_update = create_audit_on_update
         self.checksum_match = checksum_match
         self.link_valid = link_valid
@@ -45,23 +48,32 @@ class FakeForumClient:
 
     def get_topic_stream(self, topic_id: int) -> list[int]:
         self.calls.append(("get_topic_stream", topic_id))
-        return [pid for pid, _, _ in self.posts]
+        return [pid for pid, _, _, _, _ in self.posts]
 
     def get_posts(self, topic_id: int, post_ids: list[int]) -> list[dict[str, Any]]:
         self.calls.append(("get_posts", list(post_ids)))
         wanted = set(post_ids)
         return [
-            {"id": pid, "username": uname}
-            for pid, uname, _ in self.posts
+            {"id": pid, "post_number": pnum, "username": uname}
+            for pid, pnum, uname, _, _ in self.posts
             if pid in wanted
         ]
 
     def get_post_raw(self, post_id: int) -> str:
         self.calls.append(("get_post_raw", post_id))
-        for pid, _, raw in self.posts:
+        for pid, _, _, _, editable in self.posts:
             if pid == post_id:
-                return raw
+                return editable
         raise KeyError(post_id)
+
+    def get_raw_with_prefix(self, topic_id: int, post_number: int) -> str:
+        self.calls.append(("get_raw_with_prefix", (topic_id, post_number)))
+        for _, pnum, _, prefix, editable in self.posts:
+            if pnum == post_number:
+                if prefix and editable:
+                    return f"{prefix}\n\n{editable}"
+                return prefix or editable
+        raise KeyError(post_number)
 
     def validate_link(self, url: str) -> dict[str, Any]:
         self.calls.append(("validate_link", url))
@@ -82,27 +94,30 @@ class FakeForumClient:
         self.review.update(payload["review"])
         if self.create_audit_on_update:
             next_id = self.posts[-1][0] + 1
-            audit_raw = (
+            next_num = self.posts[-1][1] + 1
+            audit_prefix = (
                 f"{MOD.AUDIT_START}\n"
                 f"> **Review updated by @kongeskog**\n>\n"
                 f"> - **Version**: `{old_ver}` → `{new_ver}`\n"
                 f"{MOD.AUDIT_END}"
             )
-            self.posts.append((next_id, "kongeskog", audit_raw))
+            # Matches real Mudita Forum behavior: editable raw starts empty, prefix lives in /raw.
+            self.posts.append((next_id, next_num, "kongeskog", audit_prefix, ""))
         return {"review": dict(self.review)}
 
     def update_post(self, post_id: int, raw: str, edit_reason: str) -> dict[str, Any]:
         self.calls.append(("update_post", (post_id, raw, edit_reason)))
-        for idx, (pid, uname, _) in enumerate(self.posts):
+        for idx, (pid, pnum, uname, prefix, _) in enumerate(self.posts):
             if pid == post_id:
-                self.posts[idx] = (pid, uname, raw)
+                self.posts[idx] = (pid, pnum, uname, prefix, raw)
                 break
         return {"post": {"id": post_id}}
 
     def create_post(self, topic_id: int, raw: str) -> dict[str, Any]:
         self.calls.append(("create_post", (topic_id, raw)))
         next_id = self.posts[-1][0] + 1
-        self.posts.append((next_id, "kongeskog", raw))
+        next_num = self.posts[-1][1] + 1
+        self.posts.append((next_id, next_num, "kongeskog", "", raw))
         return {"id": next_id}
 
 
@@ -164,10 +179,11 @@ class UpdateForumReleaseTest(unittest.TestCase):
         self.assertTrue(res["review_updated"])
         self.assertTrue(res["comment_updated"])
         self.assertEqual(res["comment_post_id"], 101)
-        final_raw = client.get_post_raw(101)
-        self.assertIn(MOD.AUDIT_START, final_raw)
-        self.assertIn(MOD.AUDIT_END, final_raw)
-        self.assertTrue(final_raw.endswith("## What's New\n- Fixed stuck call state"))
+        self.assertEqual(client.get_post_raw(101), "## What's New\n- Fixed stuck call state")
+        full_raw = client.get_raw_with_prefix(16492, 2)
+        self.assertIn(MOD.AUDIT_START, full_raw)
+        self.assertIn(MOD.AUDIT_END, full_raw)
+        self.assertTrue(full_raw.endswith("## What's New\n- Fixed stuck call state"))
 
     def test_idempotent_rerun_skips_review_put_and_duplicate_notes(self) -> None:
         client = FakeForumClient(sample_review())
@@ -221,6 +237,35 @@ class UpdateForumReleaseTest(unittest.TestCase):
     def test_cookie_formatter_accepts_raw_token_or_header(self) -> None:
         self.assertEqual(MOD.format_cookie_header("abc123"), "_t=abc123")
         self.assertEqual(MOD.format_cookie_header("_t=abc123; _forum_session=xyz"), "_t=abc123; _forum_session=xyz")
+
+    def test_user_api_key_rsa_roundtrip_and_nonce_check(self) -> None:
+        import base64, json, subprocess, tempfile, urllib.parse
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            url = MOD.start_user_api_key_flow("https://forum.mudita.com", cfg)
+            parsed = urllib.parse.urlparse(url)
+            qs = urllib.parse.parse_qs(parsed.query)
+            pub_pem = qs["public_key"][0]
+            nonce = qs["nonce"][0]
+
+            plain = json.dumps({"key": "deadbeef1234", "nonce": nonce, "api": 4}).encode("utf-8")
+            pub_file = cfg / "pub.pem"
+            in_file = cfg / "in.json"
+            pub_file.write_text(pub_pem, encoding="utf-8")
+            in_file.write_bytes(plain)
+            enc = subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-encrypt",
+                    "-pubin", "-inkey", str(pub_file),
+                    "-pkeyopt", "rsa_padding_mode:pkcs1",
+                    "-in", str(in_file),
+                ],
+                check=True,
+                capture_output=True,
+            ).stdout
+            key_path = MOD.finish_user_api_key_flow(cfg, base64.b64encode(enc).decode("ascii"))
+            self.assertEqual(MOD.read_secret_file(key_path), "deadbeef1234")
+            self.assertFalse((cfg / "pending-key.json").exists())
 
 
 if __name__ == "__main__":
