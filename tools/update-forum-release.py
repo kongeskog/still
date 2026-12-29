@@ -337,6 +337,14 @@ class ForumClient:
             write=True,
         )
 
+    def verify_now(self, topic_id: int) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/sideloaded-apps/verify-now",
+            json_body={"topic_id": topic_id},
+            write=True,
+        )
+
     def update_post(self, post_id: int, raw: str, edit_reason: str) -> dict[str, Any]:
         return self.request_json(
             "PUT",
@@ -631,6 +639,12 @@ def update_forum_release(
 
         client.update_review(topic_id, payload)
         result["review_updated"] = True
+        try:
+            ver = client.verify_now(topic_id)
+            if isinstance(ver.get("verification"), dict):
+                result["verification"] = ver["verification"]
+        except ForumError:
+            pass
 
     clean_notes = notes.strip()
     version_changed = (current.get("apk_version") or "").strip() != version.strip()

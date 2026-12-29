@@ -108,6 +108,10 @@ class FakeForumClient:
             self.posts.append((next_id, next_num, "kongeskog", audit_prefix, ""))
         return {"review": dict(self.review)}
 
+    def verify_now(self, topic_id: int) -> dict[str, Any]:
+        self.calls.append(("verify_now", topic_id))
+        return {"success": True, "verification": {"consistency_status": "consistent"}}
+
     def update_post(self, post_id: int, raw: str, edit_reason: str) -> dict[str, Any]:
         self.calls.append(("update_post", (post_id, raw, edit_reason)))
         for idx, (pid, pnum, uname, prefix, _) in enumerate(self.posts):
@@ -180,6 +184,7 @@ class UpdateForumReleaseTest(unittest.TestCase):
             poll_delay_secs=0,
         )
         self.assertTrue(res["review_updated"])
+        self.assertEqual(res["verification"]["consistency_status"], "consistent")
         self.assertTrue(res["comment_updated"])
         self.assertEqual(res["comment_post_id"], 101)
         self.assertEqual(client.get_post_raw(101), "## What's New\n- Fixed stuck call state")
