@@ -135,3 +135,28 @@ jobs:
               --title "Still ${VER}" \
               --generate-notes
           fi
+
+      - name: Update Mudita Forum Community App listing
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.tag }}
+          VER: ${{ steps.build.outputs.ver }}
+          SHA: ${{ steps.build.outputs.sha }}
+          MUDITA_FORUM_TOPIC_ID: ${{ vars.MUDITA_FORUM_TOPIC_ID || '16492' }}
+          MUDITA_FORUM_COOKIE: ${{ secrets.MUDITA_FORUM_COOKIE }}
+          MUDITA_FORUM_USER_API_KEY: ${{ secrets.MUDITA_FORUM_USER_API_KEY }}
+        run: |
+          if [ -z "$MUDITA_FORUM_COOKIE" ] && [ -z "$MUDITA_FORUM_USER_API_KEY" ]; then
+            echo "Skipping Mudita Forum update (neither MUDITA_FORUM_COOKIE nor MUDITA_FORUM_USER_API_KEY secret is set)."
+            exit 0
+          fi
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          gh release view "$TAG" --repo "${{ github.repository }}" --json body -q .body > "$NOTES_FILE"
+          APK_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/still-${VER}.apk"
+          python3 tools/update-forum-release.py \
+            --topic-id "$MUDITA_FORUM_TOPIC_ID" \
+            --version "$VER" \
+            --apk-url "$APK_URL" \
+            --checksum "$SHA" \
+            --notes-file "$NOTES_FILE"

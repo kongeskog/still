@@ -18,3 +18,11 @@ scan its own screen.
   ephemeral `StillLink` QR URL over `adb logcat` and opens it in a desktop browser so the
   official Signal app on the same phone can scan it. Requires Java and a prior Gradle
   build (for the cached `zxing` core jar).
+- [`update-forum-release.py`](update-forum-release.py) — updates Still's Mudita Forum
+  Community App listing (`topic_id = 16492` on `forum.mudita.com`, powered by
+  `discourse-apk-ranking`) with a new `apk_version`, `apk_link`, and SHA-256 `apk_checksum`,
+  preserving all other fields, then appends the release notes to the auto-generated
+  `<!-- apk-audit-start -->` comment. Runs automatically in `.github/workflows/release.yml`
+  and `.github/workflows/sync-forum.yml` once `MUDITA_FORUM_COOKIE` (the Discourse `_t`
+  session cookie for `@kongeskog`) is added as a GitHub Actions repository secret.
+  Unit tests: `python3 -m unittest tools/test_update_forum_release.py`.

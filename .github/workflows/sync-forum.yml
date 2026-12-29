@@ -1,0 +1,61 @@
+name: Sync Mudita Forum Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published GitHub Release tag to sync (e.g. v0.2.8). Defaults to latest release.'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Validate and print payload without modifying forum.mudita.com'
+        type: boolean
+        default: false
+      force_notes:
+        description: 'Replace existing release notes on the matching audit comment'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Update Mudita Forum listing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync GitHub Release to Mudita Forum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE_NOTES: ${{ inputs.force_notes }}
+          MUDITA_FORUM_TOPIC_ID: ${{ vars.MUDITA_FORUM_TOPIC_ID || '16492' }}
+          MUDITA_FORUM_COOKIE: ${{ secrets.MUDITA_FORUM_COOKIE }}
+          MUDITA_FORUM_USER_API_KEY: ${{ secrets.MUDITA_FORUM_USER_API_KEY }}
+        run: |
+          if [ "$DRY_RUN" != "true" ] && [ -z "$MUDITA_FORUM_COOKIE" ] && [ -z "$MUDITA_FORUM_USER_API_KEY" ]; then
+            echo "Skipping Mudita Forum sync (set MUDITA_FORUM_COOKIE repository secret to enable)."
+            exit 0
+          fi
+
+          TAG="${INPUT_TAG:-$RELEASE_TAG}"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName -q '.[0].tagName')"
+          fi
+          [ -n "$TAG" ] || { echo "No release tag found." >&2; exit 1; }
+
+          ARGS=(--topic-id "$MUDITA_FORUM_TOPIC_ID" --from-gh-release "$TAG" --gh-repo "${{ github.repository }}")
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "$FORCE_NOTES" = "true" ]; then
+            ARGS+=(--force-notes)
+          fi
+          python3 tools/update-forum-release.py "${ARGS[@]}"
