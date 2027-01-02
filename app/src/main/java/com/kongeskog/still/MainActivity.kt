@@ -124,6 +124,7 @@ import java.util.Locale
 import com.kongeskog.still.ui.SpikeScreen
 import com.kongeskog.still.ui.WelcomeScreen
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -182,11 +183,15 @@ class MainActivity : ComponentActivity() {
                         loaded = true
                     }
                     val account by client.account.collectAsState()
+                    val isRestarting by restarting
                     var page by remember { mutableStateOf(Page.Welcome) }
+                    LaunchedEffect(account != null) {
+                        if (account != null && page != Page.Welcome) page = Page.Welcome
+                    }
 
                     val current = account
                     when {
-                        !loaded -> Unit // one blank white frame while the database opens
+                        !loaded || isRestarting -> Unit // one blank white frame while the database opens or restarts
                         current != null -> Chats(client)
                         page == Page.Link -> Linking(client, onBack = { page = Page.Welcome })
                         page == Page.Checks -> Checks(onBack = { page = Page.Welcome })
@@ -205,6 +210,8 @@ class MainActivity : ComponentActivity() {
     private val requestedAnswerCall = mutableStateOf(false)
     /** Set when a Signal Call Link deep link (`https://signal.link/call/#key=...` or `sgnl://...`) is opened. */
     private val requestedCallLink = mutableStateOf<String?>(null)
+    /** True while tearing down and relaunching Still after primary promotion so onboarding never mounts. */
+    private val restarting = mutableStateOf(false)
     private var resumed = false
     private val recorder by lazy { VoiceRecorder(this) }
     private val player by lazy { VoicePlayer(this) }
@@ -848,15 +855,25 @@ class MainActivity : ComponentActivity() {
             Nav.MakeMain -> {
                 var busy by remember { mutableStateOf(false) }
                 var error by remember { mutableStateOf<String?>(null) }
+                BackHandler(enabled = busy) {}
                 ConfirmScreen(
                     getString(R.string.app_main_device), getString(R.string.app_signal_on_this_phone_will_be_signed_), getString(R.string.app_make_still_the_main_device),
-                    busy, error, onBack = pop,
+                    busy, error, onBack = { if (!busy) pop() },
                 ) {
+                    if (busy) return@ConfirmScreen
                     busy = true
-                    scope.launch {
-                        error = client.becomeMainDevice()
-                        busy = false
-                        if (error == null) restart(client)
+                    error = null
+                    // Run on lifecycleScope (not Chats's Compose scope): restart() unmounts Chats
+                    // and clears client.account while tearing down the Rust core, which would cancel
+                    // a Compose-scoped coroutine before startActivity() runs.
+                    lifecycleScope.launch {
+                        val err = client.becomeMainDevice()
+                        if (err == null) {
+                            restart(client)
+                        } else {
+                            error = err
+                            busy = false
+                        }
                     }
                 }
             }
@@ -1779,9 +1796,11 @@ class MainActivity : ComponentActivity() {
      * a newly linked or promoted device starts with a fresh Rust core, RingRTC manager, and service.
      */
     private suspend fun restart(client: SignalClient) {
+        restarting.value = true
         stopService(Intent(this, ConnectionService::class.java))
-        withContext(Dispatchers.IO) { client.shutdown() }
+        withContext(NonCancellable + Dispatchers.IO) { client.shutdown() }
         startActivity(Intent.makeRestartActivityTask(componentName))
+        finish()
     }
 
     /** Time of day for today, in the system's 12- or 24-hour style; otherwise day and month. */

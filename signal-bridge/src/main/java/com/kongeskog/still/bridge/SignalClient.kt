@@ -433,6 +433,9 @@ class SignalClient private constructor(private val context: Context) {
             typingJobs.values.forEach { it.cancel() }
             typingJobs.clear()
         }
+        runCatching { oldCalls?.close() }
+        runCatching { oldCore?.shutdown() }
+        runCatching { oldCore?.close() }
         _typing.value = emptySet()
         _history.value = null
         _connection.value = "Not connected"
@@ -440,9 +443,6 @@ class SignalClient private constructor(private val context: Context) {
         _groupCallPeeks.value = emptyMap()
         _linkState.value = null
         _account.value = null
-        runCatching { oldCalls?.close() }
-        runCatching { oldCore?.shutdown() }
-        runCatching { oldCore?.close() }
     }
 
     /** Saves the settings. */
